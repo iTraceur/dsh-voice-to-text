@@ -1,0 +1,117 @@
+/**
+ * Plugin configuration (schemastery). Secrets are NOT part of this schema: they live in the DSH
+ * credential store under the keys in `CREDENTIAL_KEYS` and are edited from the plugin page.
+ */
+import Schema from '@deepseek-ai/schemastery';
+import { DEFAULT_HALLUCINATION_PHRASES } from '../shared/constants.js';
+import { MODEL_ORIGINS } from '../shared/models.js';
+
+const provider = (list) => Schema.union(list).description('Which provider handles a new job by default.');
+const num = (fallback, min, max, step = 0.1) => Schema.number().min(min).max(max).step(step).default(fallback);
+const nat = (fallback, min, max) => Schema.natural().min(min).max(max).default(fallback);
+
+export const Config = Schema.object({
+  dataRoot: Schema.string().description('Where models, uploads, transcripts and job state live. Empty = ~/.dsh/data/dsh-stt.').default(''),
+  threads: nat(4, 1, 32).description('ONNX Runtime intra-op threads for local models (0 = auto).'),
+  defaultProvider: provider(['local', 'paraformer', 'openai', 'dashscope', 'volcengine', 'xfyun']).default('local'),
+  defaultLanguage: Schema.string().description('Default language hint for Whisper (ISO code such as zh, en, ja). Empty = detect automatically and keep one language for the whole recording.').default(''),
+  whisperModel: Schema.union(['tiny', 'base', 'small', 'medium', 'large-v3']).description('Default local Whisper model (int8).').default('small'),
+  whisperPinLanguage: Schema.boolean().description('Pin Whisper\'s detected language after the first unit so every unit is transcribed in the same language.').default(true),
+  ffmpegPath: Schema.string().description('Path to ffmpeg. Empty = bundled binary, then PATH.').default(''),
+  modelOrigins: Schema.array(Schema.string().pattern(/^https?:\/\/./)).description('Hugging Face-compatible origins probed for model downloads (first to answer wins).').default([...MODEL_ORIGINS]),
+
+  paraformer: Schema.object({
+    hotwords: Schema.dict(Schema.string()).description('Hotword → boosting score (e.g. 20). Empty score = use default).').default({}),
+    hotwordsScore: num(1.5, 0.1, 10, 0.1),
+  }),
+
+  diarization: Schema.object({
+    enabled: Schema.boolean().description('Run speaker diarization for new jobs.').default(true),
+    embeddingModel: Schema.union(['auto', 'zh', 'en']).description('Speaker embedding model; auto picks by language.').default('auto'),
+    threshold: num(0.7, 0.3, 0.9, 0.01).description('Clustering threshold: higher = fewer speakers (clusters merge more easily).'),
+    minSpeakers: nat(1, 1, 20).description('Lower bound when speakerCount is not given (0 = auto).'),
+    maxSpeakers: nat(10, 1, 50).description('Upper bound when speakerCount is not given.'),
+  }),
+
+  units: Schema.object({
+    maxSeconds: num(20, 5, 60, 1).description('Longest diarization unit (turns are split at silences to stay under this).'),
+    padSeconds: num(0.2, 0, 1, 0.05).description('Context padding around each unit (not transcribed).'),
+    minSeconds: num(0.3, 0.1, 2, 0.05).description('Speech spans shorter than this are dropped.'),
+    mergeGapSeconds: num(0.5, 0, 5, 0.1).description('Gaps shorter than this between same-speaker spans are merged.'),
+  }),
+  chunkMaxSeconds: nat(30, 10, 60).description('Longest audio chunk sent to the ASR model in one call.'),
+
+  output: Schema.object({
+    formats: Schema.array(Schema.union(['md', 'srt', 'txt', 'json'])).description('Files written next to transcript.json.').default(['md']),
+    dir: Schema.string().description('Transcript output directory. Empty = ~/.dsh/data/dsh-stt/transcripts.').default(''),
+    timestamps: Schema.union(['segment', 'none']).description('Timestamps in the Markdown export.').default('segment'),
+    srtSpeakerPrefix: Schema.string().description('Speaker prefix per SRT cue ("name: ", "[name] " or empty).').default('name: '),
+  }),
+
+  jobs: Schema.object({
+    maxConcurrent: nat(1, 1, 4).description('Jobs transcribing at the same time (local engines are CPU-bound).'),
+    maxDurationMinutes: nat(240, 5, 1440).description('Jobs whose audio is longer than this are refused.'),
+    keepWav: Schema.union(['auto', 'always', 'never']).description('Keep the decoded 16 kHz WAV: auto = only when the source is not streamable.').default('auto'),
+    retentionDays: nat(30, 1, 365).description('Finished job folders are deleted after this many days (0 = never).'),
+  }),
+  uploadMaxBytes: nat(2 * 1024 ** 3, 1024 ** 2, 64 * 1024 ** 3).description('Largest upload accepted by the page.'),
+
+  filters: Schema.object({
+    hallucinationPhrases: Schema.array(Schema.string()).description('Segments consisting only of these phrases are removed.').default([...DEFAULT_HALLUCINATION_PHRASES]),
+    repeatLimit: nat(4, 1, 20).description('Drop a segment whose text is a phrase repeated more than this many times.'),
+  }),
+
+
+  providers: Schema.object({
+    openai: Schema.object({
+      baseUrl: Schema.string().pattern(/^https?:\/\/./).default('https://api.openai.com/v1'),
+      model: Schema.string().default('gpt-4o-transcribe'),
+      responseFormat: Schema.union(['auto', 'verbose_json', 'json', 'text']).description('Response format for /audio/transcriptions; auto = verbose_json unless the model is gpt-4o*.').default('auto'),
+      temperature: num(0, 0, 1, 0.1).description('Sampling temperature (0 = greedy).'),
+      maxFileBytes: nat(25 * 1024 ** 2, 1024 ** 2, 512 * 1024 ** 2).description('Files up to this size are sent whole; larger ones are split into per-speaker units.'),
+      unitFallback: Schema.boolean().description('Fall back to per-unit uploads when the file is too large or timestamps are unavailable.').default(true),
+    }),
+    dashscope: Schema.object({
+      baseUrl: Schema.string().pattern(/^https?:\/\/./).default('https://dashscope.aliyuncs.com/api/v1'),
+      model: Schema.string().default('paraformer-v2'),
+      enableSpeakerDiary: Schema.boolean().description('Use DashScope built-in speaker diarization instead of the local one.').default(false),
+      temporaryOss: Schema.boolean().description('Fall back to DashScope\'s built-in temporary OSS when own object storage is not enabled or its upload fails.').default(true),
+      vocabularyId: Schema.string().description('DashScope hot-word vocabulary (vocabulary_id). Empty = none.').default(''),
+    }),
+    volcengine: Schema.object({
+      baseUrl: Schema.string().pattern(/^https?:\/\/./).default('https://openspeech.bytedance.com/api/v3'),
+      model: Schema.string().default('bigmodel'),
+      resourceId: Schema.string().description('X-Api-Resource-Id of the big-model ASR service.').default('volc.bigasr.auc.trellis'),
+      ssdVersion: Schema.string().description('ssd_version of the resource (empty = provider default).').default(''),
+    }),
+    xfyun: Schema.object({
+      baseUrl: Schema.string().pattern(/^https?:\/\/./).default('https://raasr.xfyun.cn'),
+      roleType: Schema.string().description('LFASR role type (empty = no role differentiation).').default(''),
+      pollSeconds: nat(5, 1, 30).description('Polling interval while the vendor transcribes.'),
+    }),
+  }),
+
+  storage: Schema.object({
+    enabled: Schema.boolean().description('Upload audio to your own S3-compatible bucket before calling cloud providers.').default(false),
+    preset: Schema.union(['custom', 'aws', 'r2', 'aliyun', 'tencent', 'minio']).default('custom'),
+    endpoint: Schema.string().description('e.g. https://oss-cn-hangzhou.aliyuncs.com or http://127.0.0.1:9000').default(''),
+    region: Schema.string().default('us-east-1'),
+    bucket: Schema.string().default(''),
+    forcePathStyle: Schema.boolean().description('Use endpoint/bucket/key URLs (needed for MinIO and most private deployments).').default(true),
+    publicBaseUrl: Schema.string().description('Public base URL of the bucket if it differs from the endpoint.').default(''),
+    presignTtlHours: nat(24, 1, 168).description('Lifetime of presigned download links handed to providers.'),
+    deleteAfter: Schema.boolean().description('Delete uploaded audio when the job finishes.').default(true),
+  }),
+});
+
+/** Resolve a config against defaults (the Host passes a plain object). Renamed keys are carried over so a saved
+ *  config keeps working. @param {any} raw */
+export function resolveConfig(raw) {
+  const dashscope = raw?.providers?.dashscope;
+  if (dashscope && 'phraseId' in dashscope) {
+    const { phraseId, ...rest } = dashscope;
+    if (phraseId && !rest.vocabularyId) rest.vocabularyId = phraseId;
+    return Config({ ...raw, providers: { ...raw.providers, dashscope: rest } });
+  }
+  return Config(raw);
+}

@@ -1,0 +1,10 @@
+{
+  "meta": {
+    "title": "Speech Transcriber",
+    "description": "Turn audio and video conversation files into speaker-separated, timestamped transcripts, with agent tools.",
+    "detail": "docs/DETAIL.md"
+  },
+  "entry": {
+    "label": "Speech Transcriber"
+  }
+}

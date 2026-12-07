@@ -1,0 +1,10 @@
+{
+  "meta": {
+    "title": "语音转逐字稿",
+    "description": "把语音/视频对话文件转换成带说话人分离和时间戳的逐字稿，并提供 Agent 工具。",
+    "detail": "docs/DETAIL.md"
+  },
+  "entry": {
+    "label": "语音转逐字稿"
+  }
+}

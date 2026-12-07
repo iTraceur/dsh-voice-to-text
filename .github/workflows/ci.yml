@@ -1,0 +1,93 @@
+# CI:push 到 main 或提交 PR 时,在三个操作系统上执行 安装 → 构建 → 测试 → 打包冒烟。
+# 跨 OS 是必须的:sherpa-onnx-node 与 @ffmpeg-installer/ffmpeg 都按平台分发二进制。
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  changes:
+    name: 变更范围
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      run_tests: ${{ steps.scope.outputs.run_tests }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: scope
+        shell: bash
+        run: |
+          # 手动触发始终完整检查;普通推送只跳过 README / 文档 / 截图等展示性变更
+          if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" ]]; then
+            echo "run_tests=true" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          base=""
+          if [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then
+            base="${{ github.event.pull_request.base.sha }}"
+          else
+            base="${{ github.event.before }}"
+          fi
+          if [[ -z "$base" || "$base" =~ ^0+$ ]] || ! git cat-file -e "${base}^{commit}" 2>/dev/null; then
+            echo "run_tests=true" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          files=$(git diff --no-renames --name-only "$base" HEAD)
+          echo "$files"
+          # 仅 README / docs / assets 变更时跳过完整测试
+          if [[ -z "$(echo "$files" | grep -vE '^(README(\.[^/]+)?\.md|LICENSE|docs/.*|assets/.*)$' || true)" ]]; then
+            echo "run_tests=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "run_tests=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  check:
+    name: Node ${{ matrix.node }} / ${{ matrix.os }}
+    needs: changes
+    if: needs.changes.outputs.run_tests == 'true'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        node: ['22'] # 满足 engines: ^22.19.0 || >=24.0.0 的最低支持线
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci # 同时触发 prepare 脚本完成客户端构建
+
+      - name: Syntax and i18n checks
+        run: npm run check
+
+      - name: Test
+        run: npm test
+
+      # 打包冒烟:确认 files 白名单完整,tarball 能在没有 devDependencies 的环境里安装
+      - name: Pack smoke
+        run: |
+          mkdir -p artifacts
+          npm pack --pack-destination artifacts
+          npm publish ./artifacts/*.tgz --dry-run --ignore-scripts --access public

@@ -1,0 +1,98 @@
+{
+  "name": "dsh-stt",
+  "version": "0.1.0",
+  "description": "DeepSeek Harness 插件「语音转逐字稿」：本地 Whisper / Paraformer（sherpa-onnx 离线）或云端 ASR，把音频/视频转成带说话人分离、带时间戳的逐字稿，含工作台、播放器与 Agent 工具。",
+  "keywords": [
+    "stt",
+    "speech-to-text",
+    "transcription",
+    "whisper",
+    "paraformer",
+    "sherpa-onnx",
+    "diarization",
+    "subtitle",
+    "srt",
+    "cordis",
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness"
+  ],
+  "author": "iTraceur",
+  "license": "MIT",
+  "icon": "icon.svg",
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./worker": "./src/worker/main.js",
+    "./shared": "./src/shared/index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "src/host/**/*.js",
+    "src/shared/**/*.js",
+    "src/worker/**/*.js",
+    "locale/*.json",
+    "icon.svg",
+    "cordis.patch.yml",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "node scripts/build-client.mjs",
+    "test": "node --test",
+    "check": "node scripts/check-syntax.mjs && node scripts/check-i18n.mjs",
+    "check:i18n": "node scripts/check-i18n.mjs",
+    "smoke:local": "node scripts/smoke.mjs",
+    "smoke:host": "node scripts/host-smoke.mjs",
+    "smoke:client": "node scripts/client-smoke.mjs",
+    "smoke:dom": "node scripts/dom-smoke.mjs",
+    "smoke:visual": "node scripts/visual-smoke.mjs",
+    "prepare": "npm run build"
+  },
+  "dsh": {
+    "engines": {
+      "dsh": ">=0.2.2-rc.5"
+    },
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-settings"
+      ]
+    }
+  },
+  "engines": {
+    "node": "^22.19.0 || >=24.0.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/iTraceur/dsh-stt.git"
+  },
+  "bugs": {
+    "url": "https://github.com/iTraceur/dsh-stt/issues"
+  },
+  "homepage": "https://github.com/iTraceur/dsh-stt#readme",
+  "dependencies": {
+    "@deepseek-ai/schemastery": "~3.19.0",
+    "@ffmpeg-installer/ffmpeg": "^1.1.0",
+    "sherpa-onnx-node": "1.13.8"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "~4.1.0"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.0",
+    "jsdom": "^25.0.1",
+    "playwright-core": "^1.56.1"
+  }
+}
