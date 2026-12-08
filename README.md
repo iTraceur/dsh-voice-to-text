@@ -10,11 +10,11 @@ dsh-stt 是一个 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-har
 
 | 首页 · 转写编排 | 阅读器 · 逐句跟读 |
 | --- | --- |
-| ![首页：拖入文件、选引擎、开始转写](assets/home-light.png) | ![阅读器：播放器与说话人着色的逐句文本](assets/reader-playing.png) |
+| ![首页：拖入文件、选引擎、开始转写](https://raw.githubusercontent.com/iTraceur/dsh-stt/main/assets/home-light.png) | ![阅读器：播放器与说话人着色的逐句文本](https://raw.githubusercontent.com/iTraceur/dsh-stt/main/assets/reader-playing.png) |
 | **任务进度 · 阶段卡** | **设置 · 语音模型** |
-| ![进行中：探测到导出的阶段进度](assets/progress-light.png) | ![设置：模型清单与就地下载](assets/settings-engines-light.png) |
+| ![进行中：探测到导出的阶段进度](https://raw.githubusercontent.com/iTraceur/dsh-stt/main/assets/progress-light.png) | ![设置：模型清单与就地下载](https://raw.githubusercontent.com/iTraceur/dsh-stt/main/assets/settings-engines-light.png) |
 | **暗色主题 · 首页** | **设置 · 云端引擎凭据** |
-| ![暗色主题下的首页](assets/home-dark.png) | ![设置：云端引擎与凭据](assets/settings-engines-cloud-light.png) |
+| ![暗色主题下的首页](https://raw.githubusercontent.com/iTraceur/dsh-stt/main/assets/home-dark.png) | ![设置：云端引擎与凭据](https://raw.githubusercontent.com/iTraceur/dsh-stt/main/assets/settings-engines-cloud-light.png) |
 
 界面跟随 DSH 主题令牌（`--dsw-*` / `--ds-*`），自动适配明暗；只用宿主字体，不引入外部资源。
 
