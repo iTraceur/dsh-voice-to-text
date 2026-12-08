@@ -134,7 +134,7 @@ export class Pipeline {
         // Local diarisation runs before recognition unless the engine labels speakers itself (A1).
         if (this.diarizationEnabled(job) && provider.diarizes === false) {
           await this.enter(jobId, 'diarizing', timings);
-          const d = await localDiarize({ ...options, language: job.request.language }, diarizationParams(job, this.config));
+          const d = await localDiarize({ ...options, language: job.request.language, onProgress: (ratio, extra) => this.progress(jobId, 'diarizing', ratio, extra) }, diarizationParams(job, this.config));
           turns = d.turns;
           vadSpans = d.vadSpans;
           mark();
@@ -357,40 +357,61 @@ export class Pipeline {
     const provider = this.providers.get(job.provider);
     if (!provider) throw new SttError('provider/unknown', `no provider named "${job.provider}"`);
     await this.phase(job.id, 'diarizing');
-    const d = await localDiarize({
-      job, wavPath, signal, config: this.config, engine: this.engine, models: this.models, secrets: this.secrets,
-      onProgress: (ratio, extra) => this.progress(job.id, 'diarizing', ratio, extra), onPhase: (phase, extra) => this.phase(job.id, phase, extra),
-      language: job.request.language,
-    }, { ...diarizationParams(job, this.config), ...params });
-    const turns = d.turns;
-    let segments = transcript.segments.map((s) => ({ ...s, ambiguous: undefined }));
-    if (alignment.path === 'A') {
-      // Path A segments carry their unit; re-assign each unit's speaker from the new turns.
-      const unitSpeakers = alignment.unitSpeakers.map((u) => speakerForSpan(u, turns));
-      segments = segments.map((s) => ({ ...s, speaker: unitSpeakers[s.unit] !== undefined ? unitSpeakers[s.unit] : speakerForSpan(s, turns) }));
-    } else {
-      segments = alignSegmentsToTurns(segments, turns);
+    try {
+      const d = await localDiarize({
+        job, wavPath, signal, config: this.config, engine: this.engine, models: this.models, secrets: this.secrets,
+        onProgress: (ratio, extra) => this.progress(job.id, 'diarizing', ratio, extra), onPhase: (phase, extra) => this.phase(job.id, phase, extra),
+        language: job.request.language,
+      }, { ...diarizationParams(job, this.config), ...params });
+      const turns = d.turns;
+      let segments = transcript.segments.map((s) => ({ ...s, ambiguous: undefined }));
+      if (alignment.path === 'A') {
+        // Path A segments carry their unit; re-assign each unit's speaker from the new turns.
+        const unitSpeakers = alignment.unitSpeakers.map((u) => speakerForSpan(u, turns));
+        segments = segments.map((s) => ({ ...s, speaker: unitSpeakers[s.unit] !== undefined ? unitSpeakers[s.unit] : speakerForSpan(s, turns) }));
+      } else {
+        segments = alignSegmentsToTurns(segments, turns);
+      }
+      segments = segments.map((s, i) => ({ ...s, id: i + 1 }));
+      const next = refreshTranscript({
+        ...transcript, segments,
+        diarization: { method: 'pyannote-seg-3-0', embedding: params.embedding ?? this.config.diarization.embeddingModel, threshold: params.threshold ?? this.config.diarization.threshold, numSpeakers: params.numSpeakers ?? null },
+      });
+      await this.persist(job, next);
+      // Remember the parameters that produced this (user-corrected) speaker split so a later
+      // re-transcription reuses them instead of falling back to the job's original request /
+      // the global defaults and undoing the fix.
+      const record = await this.store.update(job.id, (r) => ({
+        ...r, state: 'done', progress: { phase: 'done', percent: 100 },
+        diarization: {
+          threshold: params.threshold ?? this.config.diarization.threshold,
+          numSpeakers: params.numSpeakers ?? null,
+          embedding: params.embedding ?? this.config.diarization.embeddingModel,
+        },
+        result: { ...r.result, speakers: next.speakers.length },
+      }));
+      this.onChange(record);
+      return { record, transcript: next };
+    } catch (/** @type {any} */ e) {
+      // A failed re-split must surface its real error on the job itself; leaving the job "running"
+      // made a later app restart mislabel it as job/interrupted and hide what actually went wrong.
+      const err = toSttError(e, 'internal');
+      const state = err.code === 'job/cancelled' ? 'cancelled' : 'failed';
+      try {
+        const record = await this.store.update(job.id, (r) => ({
+          ...r,
+          cancelRequested: false,
+          state,
+          progress: { phase: state, percent: r.progress?.percent ?? 0 },
+          error: { code: err.code, message: err.message, ...(err.details ? { details: err.details } : {}) },
+        }));
+        this.onChange(record);
+      } catch (persistError) {
+        // A failing recovery write must never mask the real error — log it and rethrow `e`.
+        this.log(`job ${job.id}: failed to persist the rediarize failure state: ${toSttError(persistError, 'internal').message}`);
+      }
+      throw err;
     }
-    segments = segments.map((s, i) => ({ ...s, id: i + 1 }));
-    const next = refreshTranscript({
-      ...transcript, segments,
-      diarization: { method: 'pyannote-seg-3-0', embedding: params.embedding ?? this.config.diarization.embeddingModel, threshold: params.threshold ?? this.config.diarization.threshold, numSpeakers: params.numSpeakers ?? null },
-    });
-    await this.persist(job, next);
-    // Remember the parameters that produced this (user-corrected) speaker split so a later
-    // re-transcription reuses them instead of falling back to the job's original request /
-    // the global defaults and undoing the fix.
-    const record = await this.store.update(job.id, (r) => ({
-      ...r, state: 'done', progress: { phase: 'done', percent: 100 },
-      diarization: {
-        threshold: params.threshold ?? this.config.diarization.threshold,
-        numSpeakers: params.numSpeakers ?? null,
-        embedding: params.embedding ?? this.config.diarization.embeddingModel,
-      },
-      result: { ...r.result, speakers: next.speakers.length },
-    }));
-    this.onChange(record);
-    return { record, transcript: next };
   }
 
   /** @param {any} job @param {Record<string, string>} names speaker id → display name ('' clears) */
@@ -436,9 +457,9 @@ export function diarizationParams(/** @type {any} */ job, /** @type {any} */ con
   const ov = job.diarization ?? {};
   const params = {
     threshold: ov.threshold ?? d.threshold,
-    minSpeakers: d.minSpeakers,
     maxSpeakers: d.maxSpeakers,
     embedding: ov.embedding ?? d.embeddingModel,
+    shortTurnSeconds: d.shortTurnSeconds,
   };
   if (count && count > 0) params.numSpeakers = Math.min(count, d.maxSpeakers);
   else if (ov.numSpeakers && ov.numSpeakers > 0) params.numSpeakers = Math.min(ov.numSpeakers, d.maxSpeakers);

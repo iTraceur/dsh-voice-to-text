@@ -4,7 +4,7 @@
  */
 import Schema from '@deepseek-ai/schemastery';
 import { DEFAULT_HALLUCINATION_PHRASES } from '../shared/constants.js';
-import { MODEL_ORIGINS } from '../shared/models.js';
+import { DEFAULT_DIARIZATION, MODEL_CATALOG, MODEL_ORIGINS } from '../shared/models.js';
 
 const provider = (list) => Schema.union(list).description('Which provider handles a new job by default.');
 const num = (fallback, min, max, step = 0.1) => Schema.number().min(min).max(max).step(step).default(fallback);
@@ -27,9 +27,9 @@ export const Config = Schema.object({
 
   diarization: Schema.object({
     enabled: Schema.boolean().description('Run speaker diarization for new jobs.').default(true),
-    embeddingModel: Schema.union(['auto', 'zh', 'en']).description('Speaker embedding model; auto picks by language.').default('auto'),
-    threshold: num(0.7, 0.3, 0.9, 0.01).description('Clustering threshold: higher = fewer speakers (clusters merge more easily).'),
-    minSpeakers: nat(1, 1, 20).description('Lower bound when speakerCount is not given (0 = auto).'),
+    shortTurnSeconds: num(DEFAULT_DIARIZATION.shortTurnSeconds, 0, 5, 0.1).description('Short-turn smoothing cap: turns below this join the temporally closer neighbour longer than 3s; 0 disables.'),
+    embeddingModel: Schema.union(['auto', ...Object.keys(MODEL_CATALOG.embedding)]).description('Speaker embedding model; auto picks by language.').default('auto'),
+    threshold: num(DEFAULT_DIARIZATION.threshold, 0.3, 0.9, 0.01).description('Clustering threshold: higher = fewer speakers (clusters merge more easily).'),
     maxSpeakers: nat(10, 1, 50).description('Upper bound when speakerCount is not given.'),
   }),
 

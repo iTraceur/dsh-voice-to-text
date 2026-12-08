@@ -3,6 +3,7 @@
 // headings, monospace for timecodes, motion driven by the token curves/timings declared in styles.css.
 import React, { Component, useEffect, useRef, useState } from 'react';
 import { t } from './i18n.js';
+import { DEFAULT_DIARIZATION, EMBEDDING_OPTIONS } from '../shared/models.js';
 
 export function cx(...parts) { return parts.filter(Boolean).join(' '); }
 
@@ -380,4 +381,31 @@ export class ErrorBoundary extends Component {
       </div>
     );
   }
+}
+
+/* Speaker-diarization parameter fields — the single source shared by Settings › Speaker diarization and the
+   reader's re-diarize dialog, so labels, ranges and defaults can never drift apart again.
+   `values` uses the config-schema key names; `onChange(key, value)` receives one changed key at a time. */
+export function DiarizationFields({ values, onChange, countHelp, countPlaceholder }) {
+  const threshold = values.threshold ?? DEFAULT_DIARIZATION.threshold;
+  return (
+    <>
+      <Field label={t('settings.field.diarization.threshold')} help={t('settings.help.threshold')}>
+        <span className="stt-range-row">
+          <input type="range" className="stt-range" min={0.3} max={0.9} step={0.01} value={threshold}
+            onChange={(e) => onChange('threshold', Number(e.target.value))} aria-label={t('settings.field.diarization.threshold')} />
+          <output className="stt-range-value">{threshold.toFixed(2)}</output>
+        </span>
+      </Field>
+      <Field label={t('settings.field.diarization.maxSpeakers')} help={countHelp}>
+        <NumberInput value={values.maxSpeakers} onChange={(v) => onChange('maxSpeakers', v)} min={1} max={50} placeholder={countPlaceholder} />
+      </Field>
+      <Field label={t('settings.field.diarization.embeddingModel')} help={t('settings.help.embeddingModel')}>
+        <Select value={values.embeddingModel ?? 'auto'} onChange={(v) => onChange('embeddingModel', v)} options={EMBEDDING_OPTIONS.map((o) => ({ value: o.value, label: t(o.labelKey) }))} />
+      </Field>
+      <Field label={t('settings.field.diarization.shortTurnSeconds')} help={t('settings.help.diarization.shortTurnSeconds')}>
+        <NumberInput value={values.shortTurnSeconds} onChange={(v) => onChange('shortTurnSeconds', v)} min={0} max={5} step={0.1} placeholder={DEFAULT_DIARIZATION.shortTurnSeconds} />
+      </Field>
+    </>
+  );
 }

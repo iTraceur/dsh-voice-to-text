@@ -15,9 +15,11 @@ import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
 import { readWav } from '../shared/wav.js';
 import { groupWords, sentencesFromWords, syntheticTimestamps, wordsFromTokens, guessLanguage } from '../shared/align.js';
+import { DEFAULT_DIARIZATION } from '../shared/models.js';
 
 const require = createRequire(import.meta.url);
 const token = process.env.DSH_STT_WORKER_TOKEN;
+const addon = require('sherpa-onnx-node/addon.js');
 if (!token) { console.error('DSH_STT_WORKER_TOKEN is required'); process.exit(2); }
 
 /** @type {any} */
@@ -110,8 +112,8 @@ async function loadWav(/** @type {string} */ wavPath) {
   return wav;
 }
 
-/** Run Silero VAD over the whole file. @param {{ model: string, wavPath: string, threshold?: number, minSilence?: number, minSpeech?: number, maxSpeech?: number }} body */
-async function handleVad(body) {
+/** Run Silero VAD over the whole file, streaming coarse progress. @param {{ model: string, wavPath: string, threshold?: number, minSilence?: number, minSpeech?: number, maxSpeech?: number }} body */
+async function handleVad(body, res) {
   const { samples, sampleRate } = await loadWav(body.wavPath);
   const vad = buildVad(body.model, body);
   const spans = [];
@@ -124,9 +126,19 @@ async function handleVad(body) {
     }
   };
   const window = 512;
-  for (let i = 0; i < samples.length; i += window) {
+  const totalWindows = Math.ceil(samples.length / window);
+  // Report ~100 progress lines regardless of length, and let pending socket events run every few
+  // seconds of audio so a client disconnect is observed and the event loop stays responsive.
+  const reportEvery = Math.max(1, Math.floor(totalWindows / 100));
+  const yieldEvery = Math.max(1, Math.floor((4 * SAMPLE_RATE) / window));
+  let w = 0;
+  for (let i = 0; i < samples.length; i += window, w++) {
     vad.acceptWaveform(samples.subarray(i, i + window));
     drain();
+    if (!res.destroyed && !res.writableEnded && (w % reportEvery === 0 || w + 1 === totalWindows)) {
+      res.write(`${JSON.stringify({ type: 'progress', done: w + 1, total: totalWindows })}\n`);
+    }
+    if (w % yieldEvery === 0) await new Promise((resolve) => setImmediate(resolve));
   }
   vad.flush();
   drain();
@@ -236,12 +248,27 @@ async function handleAsr(body, res) {
 }
 
 /** @param {{ segModel: string, embModel: string, wavPath: string, numThreads?: number, numSpeakers?: number, threshold?: number }} body */
-async function handleDiarize(body) {
+async function handleDiarize(body, res) {
   const { samples } = await loadWav(body.wavPath);
   const diar = cached(`diar:${body.segModel}:${body.embModel}`, () => buildDiarizer(body.segModel, body.embModel, body.numThreads));
-  diar.setConfig({ clustering: body.numSpeakers ? { numClusters: body.numSpeakers } : { threshold: body.threshold ?? 0.7 } });
+  diar.setConfig({ clustering: body.numSpeakers ? { numClusters: body.numSpeakers } : { threshold: body.threshold ?? DEFAULT_DIARIZATION.threshold } });
   const t0 = Date.now();
-  const segs = diar.process(samples);
+  let segs;
+  // Newer sherpa-onnx builds run the pass on a worker thread and report per-chunk progress;
+  // stream it so long recordings show a moving percentage instead of a frozen phase. Each line
+  // costs the Host an atomic job.json rewrite, so bucket to whole percent like handleVad does.
+  if (typeof addon.offlineSpeakerDiarizationProcessAsync === 'function') {
+    let lastBucket = -1;
+    segs = await addon.offlineSpeakerDiarizationProcessAsync(diar.handle, samples, (done, total) => {
+      if (res.destroyed || res.writableEnded) return;
+      const bucket = Math.floor((done / total) * 100);
+      if (bucket === lastBucket) return;
+      lastBucket = bucket;
+      res.write(`${JSON.stringify({ type: 'progress', done, total })}\n`);
+    });
+  } else {
+    segs = diar.process(samples);
+  }
   return { turns: segs.map((/** @type {any} */ s) => ({ start: s.start, end: s.end, speaker: `spk_${s.speaker}` })), elapsedMs: Date.now() - t0 };
 }
 
@@ -260,6 +287,15 @@ async function readBody(/** @type {import('node:http').IncomingMessage} */ req) 
   return raw ? JSON.parse(raw) : {};
 }
 
+/** Answer a streaming endpoint as ndjson: the handler may write progress lines, we bookend with `done`. */
+async function streamNdjson(/** @type {import('node:http').ServerResponse} */ res, /** @type {() => Promise<any>} */ handler) {
+  res.setHeader('content-type', 'application/x-ndjson');
+  res.writeHead(200);
+  const result = await handler();
+  res.write(`${JSON.stringify({ type: 'done', ...result })}\n`);
+  res.end();
+}
+
 const server = createServer(async (req, res) => {
   if (req.headers.authorization !== `Bearer ${token}`) { res.statusCode = 401; res.end(); return; }
   const path = req.url?.split('?')[0];
@@ -267,17 +303,10 @@ const server = createServer(async (req, res) => {
     if (req.method !== 'POST') { res.statusCode = 404; res.end('not found'); return; }
     const body = await readBody(req);
     if (path === '/ping') { res.setHeader('content-type', 'application/json'); res.end(JSON.stringify({ ok: true, loaded: [...loaded.keys()] })); return; }
-    if (path === '/vad') { res.setHeader('content-type', 'application/json'); res.end(JSON.stringify(await handleVad(body))); return; }
-    if (path === '/diarize') { res.setHeader('content-type', 'application/json'); res.end(JSON.stringify(await handleDiarize(body))); return; }
+    if (path === '/vad') { await streamNdjson(res, () => handleVad(body, res)); return; }
+    if (path === '/diarize') { await streamNdjson(res, () => handleDiarize(body, res)); return; }
     if (path === '/punctuate') { res.setHeader('content-type', 'application/json'); res.end(JSON.stringify(await handlePunctuate(body))); return; }
-    if (path === '/asr') {
-      res.setHeader('content-type', 'application/x-ndjson');
-      res.writeHead(200);
-      const result = await handleAsr(body, res);
-      res.write(`${JSON.stringify({ type: 'done', ...result })}\n`);
-      res.end();
-      return;
-    }
+    if (path === '/asr') { await streamNdjson(res, () => handleAsr(body, res)); return; }
     res.statusCode = 404; res.end('not found');
   } catch (e) {
     const err = /** @type {any} */ (e);

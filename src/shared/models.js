@@ -11,9 +11,24 @@
 /** Hugging Face-compatible origins, probed concurrently; the first to answer 2xx wins. */
 import { SttError } from './errors.js';
 
+export const DEFAULT_DIARIZATION = Object.freeze({ threshold: 0.5, shortTurnSeconds: 1.5 });
+
 export const MODEL_ORIGINS = ['https://modelscope.cn', 'https://huggingface.co', 'https://hf-mirror.com'];
 
 const hf = (repo, name, size, extra = {}) => ({ repo: `csukuangfj/${repo}`, name, size, ...extra });
+
+/**
+ * Single source of truth for speaker-embedding model options. Every UI select (settings page,
+ * rediarize dialog) renders from this list, so adding an entry to MODEL_CATALOG.embedding plus
+ * one line here is all it takes — there is no second hand-written options array to fall out of sync.
+ * `zh-v2` etc. must exist in MODEL_CATALOG.embedding and EMBEDDING_FILES (local-common.js).
+ */
+export const EMBEDDING_OPTIONS = [
+  { value: 'auto', labelKey: 'common.auto' },
+  { value: 'zh', labelKey: 'emb.zh' },
+  { value: 'zh-v2', labelKey: 'emb.zhV2' },
+  { value: 'en', labelKey: 'emb.en' },
+];
 
 /** @type {Record<string, Record<string, { dir: string, label: string, files: object[] }>>} */
 export const MODEL_CATALOG = {
@@ -50,6 +65,7 @@ export const MODEL_CATALOG = {
   },
   embedding: {
     zh: { dir: 'emb-eres2net-zh-cn', label: '3D-Speaker ERES2Net zh-cn', files: [hf('speaker-embedding-models', '3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx', 39593762)] },
+    'zh-v2': { dir: 'emb-eres2netv2-zh-cn', label: '3D-Speaker ERes2NetV2 zh-cn', files: [hf('speaker-embedding-models', '3dspeaker_speech_eres2netv2_sv_zh-cn_16k-common.onnx', 71441527)] },
     en: { dir: 'emb-titanet-en', label: 'NeMo TitaNet en (small)', files: [hf('speaker-embedding-models', 'nemo_en_titanet_small.onnx', 40257283)] },
   },
   vad: {

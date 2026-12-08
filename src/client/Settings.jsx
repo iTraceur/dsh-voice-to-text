@@ -4,9 +4,9 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { api } from './api.js';
 import { t } from './i18n.js';
 import { CLOUD_PROVIDERS, OUTPUT_FORMATS, PROVIDER_MODEL_PRESETS, SECRET_SCOPES, providerModelListSupported } from '../shared/index.js';
-import { MODEL_CATALOG, entrySize } from '../shared/models.js';
+import { EMBEDDING_OPTIONS, MODEL_CATALOG, entrySize } from '../shared/models.js';
 import {
-  Button, Callout, Chips, Field, Icon, Kbd, Meter, ModelField, NumberInput, PathField, Pill, SectionLabel, SecretField, Select, Spinner, SwitchRow, Toggle, bytes, cx,
+  Button, Callout, Chips, DiarizationFields, Field, Icon, Kbd, Meter, ModelField, NumberInput, PathField, Pill, SectionLabel, SecretField, Select, Spinner, SwitchRow, Toggle, bytes, cx,
 } from './components.jsx';
 import { languageOptions } from './Transcript.jsx';
 
@@ -463,8 +463,8 @@ export function Settings({ section, onSection, onClose, env, config, providers =
             ) : null}
             {sel === 'openai' ? (
               <>
-                <Field label="response_format"><Select value={cfg.responseFormat ?? 'auto'} onChange={(v) => pc('responseFormat', v)} options={['auto', 'verbose_json', 'json', 'text'].map((v) => ({ value: v, label: v }))} /></Field>
-                <Field label="temperature" help={t('settings.help.temperature')}><NumberInput value={cfg.temperature ?? 0} onChange={(v) => pc('temperature', v)} min={0} max={1} step={0.1} /></Field>
+                <Field label={t('settings.field.responseFormat')} help={t('settings.help.responseFormat')}><Select value={cfg.responseFormat ?? 'auto'} onChange={(v) => pc('responseFormat', v)} options={['auto', 'verbose_json', 'json', 'text'].map((v) => ({ value: v, label: v }))} /></Field>
+                <Field label={t('settings.field.temperature')} help={t('settings.help.temperature')}><NumberInput value={cfg.temperature ?? 0} onChange={(v) => pc('temperature', v)} min={0} max={1} step={0.1} /></Field>
               </>
             ) : null}
             {sel === 'dashscope' && cfg.model === 'paraformer-v2' ? (
@@ -478,14 +478,14 @@ export function Settings({ section, onSection, onClose, env, config, providers =
             ) : null}
             {sel === 'xfyun' ? <Field label={t('settings.field.provider.roleType')} help={t('settings.help.roleType')}><input className="stt-input is-mono" type="text" spellCheck={false} aria-label={t('settings.field.provider.roleType')} value={cfg.roleType ?? ''} onChange={(e) => pc('roleType', e.target.value.trim() || undefined)} /></Field> : null}
           </div>
+          <div className="stt-creds">
+            <SectionLabel>{t('settings.credentials', { name: t(`engine.${sel}`) })}</SectionLabel>
+            <div className="stt-st-grid">{credFields(sel, typed[sel] ?? {})}</div>
+          </div>
           <div className="stt-upload-route">
             <span className="stt-upload-route-label">{t('settings.upload.route')}</span>
             <span className={cx('stt-upload-route-text', uploadRoute === 'none' && 'is-bad')}>{t(`settings.upload.via.${uploadRoute}`)}</span>
             {uploadRoute !== 'direct' ? <button type="button" className="stt-link" onClick={() => onSection?.('storage')}>{uploadRoute === 'none' ? t('home.goRelay') : t('settings.upload.goStorage')}</button> : null}
-          </div>
-          <div className="stt-creds">
-            <SectionLabel>{t('settings.credentials', { name: t(`engine.${sel}`) })}</SectionLabel>
-            <div className="stt-st-grid">{credFields(sel, typed[sel] ?? {})}</div>
           </div>
         </>
       );
@@ -567,26 +567,19 @@ export function Settings({ section, onSection, onClose, env, config, providers =
         {diarOn ? (
           <div className="stt-rows-nested">
             <div className="stt-st-grid">
-              <Field label={t('settings.field.diarization.threshold')} help={t('settings.help.threshold')}>
-                <span className="stt-range-row">
-                  <input type="range" className="stt-range" min={0.3} max={0.9} step={0.01} value={d.diarization?.threshold ?? 0.7} onChange={(e) => change('diarization.threshold', Number(e.target.value))} aria-label={t('settings.field.diarization.threshold')} />
-                  <output className="stt-range-value">{Number(d.diarization?.threshold ?? 0.7).toFixed(2)}</output>
-                </span>
-              </Field>
-              <Field label={t('settings.field.diarization.embeddingModel')} help={t('settings.help.embeddingModel')}><Select value={d.diarization?.embeddingModel ?? 'auto'} onChange={(v) => change('diarization.embeddingModel', v)} options={[{ value: 'auto', label: t('common.auto') }, { value: 'zh', label: 'ERes2Net · 中文' }, { value: 'en', label: 'TitaNet · English' }]} /></Field>
-              <Field label={t('settings.field.diarization.minSpeakers')}><NumberInput value={d.diarization?.minSpeakers} onChange={(v) => change('diarization.minSpeakers', v)} min={1} max={20} placeholder="1" /></Field>
-              <Field label={t('settings.field.diarization.maxSpeakers')}><NumberInput value={d.diarization?.maxSpeakers} onChange={(v) => change('diarization.maxSpeakers', v)} min={1} max={50} placeholder="10" /></Field>
+              <DiarizationFields values={d.diarization} onChange={(key, value) => change(`diarization.${key}`, value)}
+                countHelp={t('settings.help.maxSpeakers')} countPlaceholder="10" />
             </div>
           </div>
         ) : null}
         <SectionLabel>{t('settings.units')}</SectionLabel>
         <p className="stt-block-desc">{t('settings.units.desc')}</p>
         <div className="stt-st-grid">
-          <Field label={t('settings.field.units.maxSeconds')}><NumberInput value={d.units?.maxSeconds} onChange={(v) => change('units.maxSeconds', v)} min={5} max={60} step={1} placeholder="20" /></Field>
-          <Field label={t('settings.field.chunkMaxSeconds')}><NumberInput value={d.chunkMaxSeconds} onChange={(v) => change('chunkMaxSeconds', v)} min={5} max={60} placeholder="30" /></Field>
-          <Field label={t('settings.field.units.padSeconds')}><NumberInput value={d.units?.padSeconds} onChange={(v) => change('units.padSeconds', v)} min={0} max={2} step={0.1} placeholder="0.2" /></Field>
-          <Field label={t('settings.field.units.mergeGapSeconds')}><NumberInput value={d.units?.mergeGapSeconds} onChange={(v) => change('units.mergeGapSeconds', v)} min={0} max={5} step={0.1} placeholder="0.5" /></Field>
-          <Field label={t('settings.field.units.minSeconds')}><NumberInput value={d.units?.minSeconds} onChange={(v) => change('units.minSeconds', v)} min={0} max={2} step={0.1} placeholder="0.3" /></Field>
+          <Field label={t('settings.field.units.maxSeconds')} help={t('settings.help.units.maxSeconds')}><NumberInput value={d.units?.maxSeconds} onChange={(v) => change('units.maxSeconds', v)} min={5} max={60} step={1} placeholder="20" /></Field>
+          <Field label={t('settings.field.chunkMaxSeconds')} help={t('settings.help.units.chunkMaxSeconds')}><NumberInput value={d.chunkMaxSeconds} onChange={(v) => change('chunkMaxSeconds', v)} min={5} max={60} placeholder="30" /></Field>
+          <Field label={t('settings.field.units.padSeconds')} help={t('settings.help.units.padSeconds')}><NumberInput value={d.units?.padSeconds} onChange={(v) => change('units.padSeconds', v)} min={0} max={2} step={0.1} placeholder="0.2" /></Field>
+          <Field label={t('settings.field.units.mergeGapSeconds')} help={t('settings.help.units.mergeGapSeconds')}><NumberInput value={d.units?.mergeGapSeconds} onChange={(v) => change('units.mergeGapSeconds', v)} min={0} max={5} step={0.1} placeholder="0.5" /></Field>
+          <Field label={t('settings.field.units.minSeconds')} help={t('settings.help.units.minSeconds')}><NumberInput value={d.units?.minSeconds} onChange={(v) => change('units.minSeconds', v)} min={0} max={2} step={0.1} placeholder="0.3" /></Field>
         </div>
         {diarOn ? (
           <Block card>

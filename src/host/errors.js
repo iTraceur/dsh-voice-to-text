@@ -10,5 +10,13 @@ export function toSttError(e, fallbackCode) {
   const cancelled = err?.name === 'AbortError' || err?.code === 'ABORT_ERR' || err?.code === 'job/cancelled';
   const code = cancelled ? 'job/cancelled' : err?.code === 'ENOENT' ? 'env/ffmpeg-missing' : fallbackCode;
   const retryable = ['ENOTFOUND', 'ETIMEDOUT', 'ECONNRESET', 'ECONNREFUSED', 'EAI_AGAIN'].includes(err?.code) || err?.name === 'TimeoutError';
-  return new SttError(code, message, { cause: e, retryable, details: typeof err?.code === 'string' && err.code !== code ? { errno: err.code } : {} });
+  // undici's `fetch failed` is a bare TypeError: the real reason (ECONNRESET, ECONNREFUSED, …)
+  // only lives on `e.cause`. Keep it, or the UI shows an empty details box and the failure is
+  // impossible to diagnose after the fact.
+  const cause = err?.cause;
+  const causeText = cause ? `${cause.code ?? cause.name ?? 'Error'}: ${cause?.message ?? cause}` : undefined;
+  const details = typeof err?.code === 'string' && err.code !== code
+    ? { errno: err.code, ...(causeText ? { cause: causeText } : {}) }
+    : causeText ? { cause: causeText } : {};
+  return new SttError(code, message, { cause: e, retryable, details });
 }

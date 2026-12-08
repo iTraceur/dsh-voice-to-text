@@ -36,27 +36,45 @@ export function renumberSpeakers(items) {
 }
 
 /**
- * Clean up raw diarization turns: turns shorter than `minTurnSeconds` are too brief to be a real speaker change,
- * so they take the speaker of their longer neighbour; adjacent same-speaker turns then merge.
+ * Clean up raw diarization turns; adjacent same-speaker turns then merge.
+ * - Turns shorter than `minTurnSeconds` (0.8 s) are too brief to be a real speaker change: they take
+ *   the speaker of their longer neighbour.
+ * - Turns shorter than `shortTurnSeconds` (1.5 s, e.g. greetings) take the speaker of the temporally
+ *   closer neighbour, but only when that neighbour is long enough (> 3 s) to be a reliable speaker.
  * @param {Turn[]} turns
- * @param {{ minTurnSeconds?: number }} [options]
+ * @param {{ minTurnSeconds?: number, shortTurnSeconds?: number }} [options]
  * @returns {Turn[]}
  */
 export function smoothTurns(turns, options = {}) {
   const min = options.minTurnSeconds ?? 0.8;
+  const short = options.shortTurnSeconds ?? min;
   const out = normalizeTurns(turns).map((t) => ({ ...t }));
   for (let i = 0; i < out.length; i++) {
     const t = out[i];
-    if (t.end - t.start >= min) continue;
+    const len = t.end - t.start;
+    if (len >= short) continue;
     const prev = out[i - 1];
     const next = out[i + 1];
     const prevLen = prev ? prev.end - prev.start : -1;
     const nextLen = next ? next.end - next.start : -1;
     if (prevLen < 0 && nextLen < 0) continue;
     const contains = (/** @type {Turn|undefined} */ n) => Boolean(n && n.start <= t.start + 0.05 && n.end >= t.end - 0.05);
-    // A neighbour that contains the brief turn always wins; otherwise the longer one does.
-    const from = contains(prev) ? prev : contains(next) ? next : prevLen >= nextLen ? prev : next;
-    t.speaker = /** @type {Turn} */ (from).speaker;
+    if (len < min) {
+      // Too brief to trust at all: a containing neighbour wins; otherwise the longer one does.
+      const from = contains(prev) ? prev : contains(next) ? next : prevLen >= nextLen ? prev : next;
+      t.speaker = /** @type {Turn} */ (from).speaker;
+      continue;
+    }
+    // Short-turn rule: follow the temporally closer neighbour, but only trust a neighbour long
+    // enough (>= 3 s) to be a reliable speaker; fall back to the closer one.
+    const gap = (/** @type {Turn|undefined} */ n, /** @type {boolean} */ before) => (n ? (before ? t.start - n.end : n.start - t.end) : Infinity);
+    const gp = contains(prev) ? -1 : gap(prev, true);
+    const gn = contains(next) ? -1 : gap(next, false);
+    const trusted = (/** @type {Turn|undefined} */ n) => Boolean(n && n.end - n.start >= 3);
+    const closer = gp <= gn ? prev : next;
+    const other = gp <= gn ? next : prev;
+    const from = trusted(closer) ? closer : trusted(other) ? other : /** @type {Turn} */ (closer);
+    t.speaker = from.speaker;
   }
   const merged = [];
   for (const t of out) {

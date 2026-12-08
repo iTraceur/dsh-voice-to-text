@@ -6,6 +6,7 @@ import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { apply } from '../index.js';
+import { API_PREFIX } from '../src/shared/constants.js';
 
 const dataRoot = process.argv[2] ?? '/tmp/dsh-voice-to-text-host';
 const whisperModel = process.argv[3] ?? 'tiny';
@@ -53,7 +54,7 @@ const ctx = {
 apply(ctx, { dataRoot, modelOrigins: ['https://hf-mirror.com', 'https://huggingface.co'], whisperModel, defaultProvider: providerId, output: { formats: ['md', 'srt', 'json', 'txt'] } });
 await new Promise((r) => setTimeout(r, 300));
 
-const PREFIX = '/api/dsh-voice-to-text';
+const PREFIX = API_PREFIX;
 const server = createServer((req, res) => {
   if (req.url === '/v1/models') { res.setHeader('content-type', 'application/json'); res.end(JSON.stringify({ data: VENDOR_MODELS.map((id) => ({ id })) })); return; }
   const route = routes.find((r) => r.kind === 'prefix' && (req.url === r.path || req.url.startsWith(`${r.path}/`)));

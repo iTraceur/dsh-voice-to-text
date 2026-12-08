@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { dictionaries } from '../src/client/i18n.js';
+import { API_PREFIX } from '../src/shared/constants.js';
 import * as fx from './fixtures.mjs';
 
 const root = path.resolve(fileURLToPath(new URL('..', import.meta.url)));
@@ -74,7 +75,7 @@ const credentials = Object.fromEntries(fx.providers.filter((p) => p.credentials.
 const json = (res, body, status = 200) => { res.statusCode = status; res.setHeader('content-type', 'application/json; charset=utf-8'); res.end(JSON.stringify(body)); };
 
 function handleApi(pathname, res) {
-  const rest = pathname.replace(/^\/api\/dsh-voice-to-text\/?/, '');
+  const rest = pathname.replace(new RegExp(`^${API_PREFIX}/?`), '');
   const parts = rest.split('/').filter(Boolean);
   if (rest === '' || rest === 'env') return json(res, { ...fx.env });
   if (rest === 'config') return json(res, { config: fx.config });
@@ -109,7 +110,7 @@ const server = http.createServer(async (req, res) => {
   if (pathname === '/theme/dp.css') return send('text/css; charset=utf-8', dpCss);
   if (pathname === '/zh.json') return send('application/json', JSON.stringify(dictionaries.zh));
   if (pathname === '/favicon.ico') { res.statusCode = 204; return res.end(); }
-  if (pathname.startsWith('/api/dsh-voice-to-text')) { req.resume(); return handleApi(pathname, res); }
+  if (pathname.startsWith(API_PREFIX)) { req.resume(); return handleApi(pathname, res); }
   res.statusCode = 404; res.end('not found');
 });
 await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));

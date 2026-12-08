@@ -118,6 +118,7 @@ export function App() {
   const [dragging, setDragging] = useState(false);
   const [toast, setToast] = useState(null);
   const [confirmRemove, setConfirmRemove] = useState(null);
+  const [viewFailedResult, setViewFailedResult] = useState(false);
   const [refreshTick, setRefreshTick] = useState(0);
   const mainRef = useRef(null);
   const toastTimer = useRef(null);
@@ -165,7 +166,7 @@ export function App() {
   useEffect(() => {
     let alive = true; let timer = null;
     const id = selectedId;
-    if (!id) { setJob(null); setTranscript(null); return undefined; }
+    if (!id) { setJob(null); setTranscript(null); setViewFailedResult(false); return undefined; }
     const run = async () => {
       let next = null;
       try { const r = await api.job(id); next = r.job ?? null; }
@@ -173,7 +174,8 @@ export function App() {
       if (!alive) return;
       if (next) {
         setJob(next);
-        if (next.state === 'done') {
+        if (next.state === 'done' || (next.result && (next.state === 'failed' || next.state === 'cancelled'))) {
+          // A failed re-split keeps the transcript from before the failure — load it so it can still be viewed.
           try { const tr = await api.transcriptJson(id); if (alive) setTranscript(tr); } catch { /* shown as loading */ }
         }
         if (isActiveJob(next)) timer = setTimeout(run, 1000);
@@ -184,6 +186,14 @@ export function App() {
   }, [selectedId, refreshTick]);
 
   const counts = useMemo(() => ({ all: jobs.length, active: jobs.filter(isActiveJob).length, done: jobs.filter((j) => j.state === 'done').length, failed: jobs.filter((j) => j.state === 'failed').length }), [jobs]);
+  // Warn before closing/reloading the app while any job (transcribe or re-split) is running.
+  const hasActiveJob = counts.active > 0;
+  useEffect(() => {
+    if (!hasActiveJob) return undefined;
+    const warn = (/** @type {BeforeUnloadEvent} */ e) => { e.preventDefault(); e.returnValue = ''; };
+    window.addEventListener('beforeunload', warn);
+    return () => window.removeEventListener('beforeunload', warn);
+  }, [hasActiveJob]);
   const envState = useMemo(() => {
     if (!env) return null;
     if (env.ffmpeg && env.ffmpeg.ok === false) return { kind: 'bad', text: t('env.ffmpegMissing') };
@@ -258,14 +268,18 @@ export function App() {
   if (!job) {
     view = <Home jobs={jobs} config={config} providers={providers} env={env} draft={draft} setDraft={setDraft} uploading={uploading}
       onPickFile={pickFile} onStart={start} onOpen={select} onCancel={cancel} onSettings={(section) => openSettings(section ?? 'engines')} />;
-  } else if (job.state === 'done') {
-    view = transcript
-      ? <Transcript job={job} transcript={transcript} onBack={goHome} onRename={rename} onRediarize={rediarize} onRetry={() => retry(job.id)} onRemove={() => setConfirmRemove(job)} notify={notify} busy={busy} />
-      : <div className="stt-loading"><Spinner size={18} /><span>{t('job.loading')}</span></div>;
-  } else if (job.state === 'failed' || job.state === 'cancelled') {
-    view = <Failed job={job} onRetry={() => retry(job.id)} onRemove={() => setConfirmRemove(job)} onBack={goHome} />;
   } else {
-    view = <Progress job={job} onCancel={() => cancel(job.id)} />;
+    const showTranscript = Boolean(transcript) && (job.state === 'done' || ((job.state === 'failed' || job.state === 'cancelled') && viewFailedResult));
+    if (showTranscript) {
+      view = <Transcript key={job.id} job={job} transcript={transcript} diarDefault={config?.diarization} onCancelJob={cancel} onBack={goHome} onRename={rename} onRediarize={rediarize} onRetry={() => retry(job.id)} onRemove={() => setConfirmRemove(job)} notify={notify} busy={busy} />;
+    } else if (job.state === 'done') {
+      view = <div className="stt-loading"><Spinner size={18} /><span>{t('job.loading')}</span></div>;
+    } else if (job.state === 'failed' || job.state === 'cancelled') {
+      view = <Failed job={job} onRetry={() => retry(job.id)} onRemove={() => setConfirmRemove(job)} onBack={goHome}
+        resultAvailable={Boolean(job.result && transcript)} onOpenResult={() => setViewFailedResult(true)} />;
+    } else {
+      view = <Progress job={job} onCancel={() => cancel(job.id)} />;
+    }
   }
 
   return (

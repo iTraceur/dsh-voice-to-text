@@ -196,7 +196,13 @@ export class SttService {
   /** @param {string} id @param {Record<string,string>} names */
   renameSpeakers(id, names) { return this.pipeline.renameSpeakers(id, names); }
   /** @param {string} id @param {any} params @param {AbortSignal} [signal] */
-  rediarize(id, params, signal) { return this.pipeline.rediarize(id, params, signal); }
+  /** Re-split speakers with a registered abort controller so cancel() works while it runs. */
+  rediarize(id, params) {
+    const controller = new AbortController();
+    this.active.set(id, controller);
+    return this.pipeline.rediarize(id, params, controller.signal)
+      .finally(() => { this.active.delete(id); });
+  }
 
   /** @param {string} id @param {string} format */
   async readTranscript(id, format = 'md') {

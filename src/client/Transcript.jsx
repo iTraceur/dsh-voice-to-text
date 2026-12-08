@@ -2,7 +2,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from './api.js';
 import { t } from './i18n.js';
-import { Button, Dialog, Field, Icon, IconButton, Kbd, Menu, NumberInput, Select, Spinner, clock, copyText, cx, dateLong, speakerStyle } from './components.jsx';
+import { Button, Dialog, DiarizationFields, Icon, IconButton, Kbd, Menu, Select, Spinner, clock, copyText, cx, dateLong, speakerStyle } from './components.jsx';
+import { DEFAULT_DIARIZATION } from '../shared/models.js';
 
 /** Whisper language codes with native names; '' = let the engine detect. */
 export const LANGUAGES = [
@@ -81,7 +82,7 @@ function SpeakerName({ name, onSubmit }) {
  * @param {{ job: any, transcript: any, onBack: () => void, onRename: (id: string, name: string|null) => Promise<void>|void,
  *   onRediarize: (params: any) => Promise<void>, onRetry: () => void, onRemove: () => void, notify: (text: string, kind?: string) => void, busy?: boolean }} props
  */
-export function Transcript({ job, transcript, onBack, onRename, onRediarize, onRetry, onRemove, notify, busy = false }) {
+export function Transcript({ job, transcript, onBack, onRename, onRediarize, onRetry, onRemove, notify, busy = false, diarDefault, onCancelJob }) {
   const segments = transcript?.segments ?? [];
   const speakers = transcript?.speakers ?? [];
   const duration = transcript?.input?.durationSeconds ?? job.result?.durationSeconds ?? 0;
@@ -202,7 +203,7 @@ export function Transcript({ job, transcript, onBack, onRename, onRediarize, onR
   ];
 
   const submitRd = async () => {
-    try { await onRediarize({ threshold: rd.threshold, numSpeakers: rd.count, embedding: rd.embedding }); setRd(null); }
+    try { await onRediarize({ threshold: rd.threshold, numSpeakers: rd.maxSpeakers, embedding: rd.embeddingModel, shortTurnSeconds: rd.shortTurnSeconds }); setRd(null); }
     catch { /* the caller reports the error */ }
   };
 
@@ -227,7 +228,7 @@ export function Transcript({ job, transcript, onBack, onRename, onRediarize, onR
         </div>
         <div className="stt-reader-actions">
           {multi && (
-            <Button icon="users" disabled={busy} onClick={() => setRd({ threshold: transcript?.diarization?.threshold ?? 0.7, count: undefined, embedding: 'auto' })}>
+            <Button icon="users" disabled={busy} onClick={() => setRd({ threshold: transcript?.diarization?.threshold ?? DEFAULT_DIARIZATION.threshold, embeddingModel: 'auto', shortTurnSeconds: diarDefault?.shortTurnSeconds ?? DEFAULT_DIARIZATION.shortTurnSeconds })}>
               {busy ? <Spinner /> : null}{t('job.rediarize')}
             </Button>
           )}
@@ -311,21 +312,14 @@ export function Transcript({ job, transcript, onBack, onRename, onRediarize, onR
       {rd && (
         <Dialog title={t('rediarize.title')} onClose={() => { if (!busy) setRd(null); }} width={480}
           foot={<>
-            <Button onClick={() => setRd(null)} disabled={busy}>{t('common.cancel')}</Button>
+            <Button onClick={() => { if (busy) onCancelJob?.(job.id); else setRd(null); }}>{t('common.cancel')}</Button>
             <Button variant="primary" icon="users" disabled={busy} onClick={submitRd}>{busy ? <Spinner /> : null}{busy ? t('rediarize.running') : t('rediarize.start')}</Button>
           </>}>
           <p className="stt-dialog-desc">{t('rediarize.desc')}</p>
-          <Field label={t('rediarize.threshold')} help={t('rediarize.thresholdHelp')} as="div">
-            <input type="range" className="stt-range" min={0.3} max={0.9} step={0.01} value={rd.threshold} onChange={(e) => setRd({ ...rd, threshold: Number(e.target.value) })} />
-            <output className="stt-range-value">{rd.threshold.toFixed(2)}</output>
-          </Field>
-          <div className="stt-field-grid">
-            <Field label={t('rediarize.count')} help={t('rediarize.countHelp')}><NumberInput value={rd.count} onChange={(v) => setRd({ ...rd, count: v })} min={1} max={50} placeholder={t('option.speakers.auto')} /></Field>
-            <Field label={t('rediarize.embedding')}>
-              <Select value={rd.embedding} onChange={(v) => setRd({ ...rd, embedding: v })} options={[
-                { value: 'auto', label: t('common.auto') }, { value: 'zh', label: '中文 · ERes2Net' }, { value: 'en', label: 'English · TitaNet' },
-              ]} />
-            </Field>
+          {/* Same fields as Settings › Speaker diarization (shared DiarizationFields), so the two surfaces never diverge again. */}
+          <div className="stt-st-grid is-2col">
+            <DiarizationFields values={rd} onChange={(key, value) => setRd({ ...rd, [key]: value })}
+              countHelp={t('rediarize.countHelp')} countPlaceholder={t('option.speakers.auto')} />
           </div>
         </Dialog>
       )}

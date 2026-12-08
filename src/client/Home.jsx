@@ -203,13 +203,13 @@ function Composer({ draft, setDraft, providers, config, env, uploading, onPickFi
             {!isPara ? (
               <Field label={t('option.language')}><Select value={draft.language} onChange={(v) => setDraft((d) => ({ ...d, language: v }))} options={languageOptions()} ariaLabel={t('option.language')} /></Field>
             ) : <Field label={t('option.language')}><span className="stt-static">{t('home.paraLanguage')}</span></Field> }
-            {draft.provider !== 'openai' ? (
-              <Field label={t('option.speakers')} help={t('option.speakers.help')}><NumberInput value={draft.speakers} onChange={(v) => setDraft((d) => ({ ...d, speakers: v }))} min={1} max={50} placeholder={t('option.speakers.auto')} /></Field>
-            ) : null}
-            <Field label={t('option.formats')} className="is-wide"><Chips multiple value={draft.formats} onChange={(v) => setDraft((d) => ({ ...d, formats: v.length ? v : ['md'] }))} options={OUTPUT_FORMATS.map((f) => ({ value: f, label: f.toUpperCase() }))} ariaLabel={t('option.formats')} size="sm" /></Field>
             {!noDiar ? (
-              <Field label={t('option.diarization')} help={t('option.diarization.help')}><Toggle on={draft.diarization} onChange={(v) => setDraft((d) => ({ ...d, diarization: v }))} /></Field>
+              <div className="stt-opt-pair">
+                <Field label={t('option.speakers')} help={t('option.speakers.help')}><NumberInput value={draft.speakers} onChange={(v) => setDraft((d) => ({ ...d, speakers: v }))} min={1} max={50} placeholder={t('option.speakers.auto')} /></Field>
+                <Field label={t('option.diarization')} help={t('option.diarization.help')} className="stt-field-compact"><Toggle on={draft.diarization} onChange={(v) => setDraft((d) => ({ ...d, diarization: v }))} /></Field>
+              </div>
             ) : null}
+            <Field label={t('option.formats')} className="is-wide"><Chips multiple value={draft.formats} onChange={(v) => setDraft((d) => ({ ...d, formats: v.length ? v : ['md'] }))} options={OUTPUT_FORMATS.map((f) => ({ value: f, label: t(`format.${f}.label`) }))} ariaLabel={t('option.formats')} size="sm" /></Field>
           </div>
           {isPara ? (
             <input className="stt-input" value={draft.hotwords ?? ''} placeholder={t('option.hotwords.placeholder')} aria-label={t('option.hotwords')} onChange={(e) => setDraft((d) => ({ ...d, hotwords: e.target.value }))} />
@@ -329,7 +329,7 @@ export function Progress({ job, onCancel }) {
 }
 
 /* ───────────────────── failure card ───────────────────── */
-export function Failed({ job, onRetry, onRemove, onBack }) {
+export function Failed({ job, onRetry, onRemove, onBack, resultAvailable, onOpenResult }) {
   const cancelled = job.state === 'cancelled';
   const code = job.error?.code ?? (cancelled ? 'job/cancelled' : 'internal');
   const hint = t(`error.hint.${code}`);
@@ -342,6 +342,7 @@ export function Failed({ job, onRetry, onRemove, onBack }) {
         <h1 className="stt-display is-sm">{job.error?.message || t('stage.cancelledTitle')}</h1>
         <div className="stt-meta"><span>{job.input?.name || job.id}</span>{job.input?.size ? <span>{bytes(job.input.size)}</span> : null}<span>{stamp(job.updatedAt)}</span></div>
         {hint !== `error.hint.${code}` ? <p className="stt-fail-hint">{hint}</p> : null}
+        {resultAvailable && onOpenResult ? <p className="stt-fail-hint"><button type="button" className="stt-link" onClick={onOpenResult}>{t('failed.viewTranscript')}</button></p> : null}
         {details ? <pre className="stt-fail-details">{details}</pre> : null}
         <div className="stt-stage-actions">
           <Button onClick={onBack} icon="arrow-left">{t('common.back')}</Button>

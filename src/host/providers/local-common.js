@@ -5,7 +5,7 @@
 import { mkdir, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { normalizeTurns, renumberSpeakers, smoothTurns } from '../../shared/align.js';
-import { catalogEntry, modelsForJob } from '../../shared/models.js';
+import { DEFAULT_DIARIZATION, catalogEntry, modelsForJob } from '../../shared/models.js';
 import { SttError } from '../errors.js';
 
 /**
@@ -81,15 +81,16 @@ export async function writeHotwords(dataRoot, hotwords, defaultScore) {
  * @param {AbortSignal} signal
  */
 export async function runVad(engine, model, wavPath, signal) {
+  // /vad answers as ndjson (coarse progress lines + one done line); we only need the done line.
   const r = await engine.request('/vad', { model, wavPath }, { signal });
   return { spans: r.spans ?? [], durationSeconds: r.durationSeconds };
 }
 
 /**
  * Run speaker diarisation (pyannote segmentation + embedding, clustering inside sherpa-onnx).
- * @param {{ engine: import('../engine.js').EngineClient, models: import('../model-store.js').ModelStore, config: any, onPhase?: any, signal?: AbortSignal, language?: string }} deps
+ * @param {{ engine: import('../engine.js').EngineClient, models: import('../model-store.js').ModelStore, config: any, onPhase?: any, onProgress?: (ratio: number, extra?: Record<string, any>) => void, signal?: AbortSignal, language?: string }} deps
  * @param {string} wavPath
- * @param {{ threshold: number, numSpeakers?: number, minSpeakers: number, maxSpeakers: number, embedding: string }} params
+ * @param {{ threshold: number, numSpeakers?: number, maxSpeakers: number, embedding: string, shortTurnSeconds?: number }} params
  */
 export async function runDiarization(deps, wavPath, params) {
   const config = deps.config;
@@ -97,14 +98,20 @@ export async function runDiarization(deps, wavPath, params) {
   // Auto: Chinese (or an unknown language, since Chinese recordings are the primary use case) uses the
   // 3D-Speaker ERes2Net model; every other language uses TitaNet.
   const kind = params.embedding === 'auto' ? (!language || /zh|cn|chinese|中文/i.test(language) ? 'zh' : 'en') : params.embedding;
-  const entries = [catalogEntry('diarization', 'pyannote-seg-3-0'), catalogEntry('embedding', kind)];
+  const embEntry = catalogEntry('embedding', kind);
+  const entries = [catalogEntry('diarization', 'pyannote-seg-3-0'), embEntry];
   const dirs = await ensureModels(deps.models, entries, { onPhase: deps.onPhase, signal: deps.signal });
   const segModel = modelPath(dirs, 'diarization', 'pyannote-seg-3-0', 'model.int8.onnx');
-  const embModel = modelPath(dirs, 'embedding', kind, kind === 'zh' ? '3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx' : 'nemo_en_titanet_small.onnx');
+  const embModel = modelPath(dirs, 'embedding', kind, embEntry.files[0].name);
   const r = await deps.engine.request('/diarize', {
     segModel, embModel, wavPath, numThreads: config.threads, numSpeakers: params.numSpeakers, threshold: params.threshold,
-  }, { signal: deps.signal });
-  let turns = smoothTurns(normalizeTurns(r.turns ?? []), { minTurnSeconds: 0.8 });
+  }, {
+    signal: deps.signal,
+    // The worker streams diarization progress as ndjson; engine.request translates the progress
+    // lines into onProgress so long recordings show a moving percentage.
+    onProgress: deps.onProgress,
+  });
+  let turns = smoothTurns(normalizeTurns(r.turns ?? []), { minTurnSeconds: 0.8, shortTurnSeconds: params.shortTurnSeconds ?? DEFAULT_DIARIZATION.shortTurnSeconds });
   if (params.numSpeakers) {
     // Oracle count requested: keep the N most talkative speakers and fold the rest into the nearest kept one.
     turns = limitSpeakers(turns, params.numSpeakers);
@@ -118,8 +125,8 @@ export async function runDiarization(deps, wavPath, params) {
 
 /**
  * Local speaker diarisation + VAD, shared by every provider (it does not depend on the ASR engine).
- * @param {{ engine: any, models: any, config: any, onPhase?: any, signal?: AbortSignal, language?: string }} o
- * @param {{ threshold: number, numSpeakers?: number, minSpeakers: number, maxSpeakers: number, embedding: string }} params
+ * @param {{ engine: any, models: any, config: any, onPhase?: any, onProgress?: (ratio: number, extra?: Record<string, any>) => void, signal?: AbortSignal, language?: string }} o
+ * @param {{ threshold: number, numSpeakers?: number, maxSpeakers: number, embedding: string, shortTurnSeconds?: number }} params
  * @returns {Promise<{ turns: any[], embedding: string, elapsedMs: number, vadSpans: any[] }>}
  */
 export async function localDiarize(o, params) {

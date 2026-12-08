@@ -698,9 +698,18 @@ body[data-ds-dark-theme] .stt-root {
 .stt-engine-desc { font-size: 11.5px; line-height: 1.45; color: var(--dh-ink-3); }
 .stt-engine-warn { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; font-size: 12px; color: var(--dh-warn); }
 
-.stt-opt-rows { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 12px 20px; }
-.stt-opt-rows > .stt-field { flex: 0 1 170px; }
-.stt-opt-rows > .stt-field:last-child, .stt-opt-rows > .stt-field.is-wide { flex: 1 1 260px; }
+.stt-opt-rows { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 12px 16px; }
+.stt-opt-rows > .stt-field { flex: 0 1 190px; }
+.stt-opt-rows > .stt-field.is-wide { flex: 1 1 260px; }
+/* Compact controls (the diarization toggle) must not stretch to fill the row, or they wrap
+   onto a second line even when there is plenty of room to their right. */
+.stt-opt-rows > .stt-field.stt-field-compact { flex: 0 0 auto; }
+/* Speaker count + diarization are one logical group: tighter gap than the row default. */
+.stt-opt-pair { display: flex; align-items: flex-start; gap: 16px; }
+/* Inputs and selects are 34px tall; center shorter controls (toggle, chips) on that line so
+   every field in the row shares the same control height. The base .stt-field-control stacks
+   vertically, so restore the row direction here. */
+.stt-opt-rows > .stt-field > .stt-field-control { flex-direction: row; align-items: center; min-height: 34px; }
 .stt-static { display: flex; align-items: center; height: 34px; padding: 0 2px; font-size: 13.5px; color: var(--dh-ink-3); }
 .stt-opt-toggles { display: flex; flex-wrap: wrap; gap: 8px 24px; }
 .stt-opt-toggle { display: flex; align-items: center; gap: 10px; font-size: 13px; color: var(--dh-ink); }
@@ -746,6 +755,8 @@ body[data-ds-dark-theme] .stt-root {
 .stt-step-line.is-active { font-weight: 600; color: var(--dh-ink); }
 .stt-step-line.is-active .stt-step-node { border-color: var(--dh-ink); box-shadow: 0 0 0 3px var(--dh-active); }
 .stt-step-line.is-active .stt-step-node::after { content: ''; width: 8px; height: 8px; border-radius: 50%; background: var(--dh-ink); animation: stt-pulse 1.2s var(--dh-ease) infinite; }
+/* The stage steps-line renders its own <Spinner> inside the active node; keep only one indicator. */
+.stt-step-line.is-active .stt-step-node:has(.stt-spinner)::after { content: none; }
 .stt-stage-detail { display: flex; align-items: center; gap: 10px; min-height: 6px; margin-top: -6px; font: 12px/1.5 var(--dh-mono); color: var(--dh-ink-3); }
 .stt-stage-detail .stt-meter { flex: 1; max-width: 220px; }
 .stt-stage-detail > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -875,6 +886,8 @@ body[data-ds-dark-theme] .stt-root {
 
 /* field grid: cells share the available width and text inputs fill their cell */
 .stt-st-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr)); gap: 14px 16px; }
+/* Fixed two columns: for narrow surfaces (dialogs) where auto-fit would collapse to one. */
+.stt-st-grid.is-2col { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .stt-st-grid .stt-input:not(.is-num) { width: 100%; }
 .stt-inline { display: flex; align-items: center; gap: 8px; }
 .stt-static { flex: none; font-size: 12.5px; color: var(--dh-ink-3); }

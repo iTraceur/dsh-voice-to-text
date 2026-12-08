@@ -160,3 +160,74 @@ test('syntheticTimestamps spreads tokens evenly when a build returns none', () =
   assert.deepEqual(syntheticTimestamps(['一'], 5, 5), [5]);
   assert.deepEqual(syntheticTimestamps([], 0, 9), []);
 });
+
+test('smoothTurns short-turn rule: greeting follows the temporally closer long neighbour', () => {
+  // A: 0-10 (long), brief greeting 10.2-11.4 (1.2s), B: 40-50 (long). The greeting is much
+  // closer to A, so it joins A even though B is the longer neighbour.
+  const turns = [
+    { start: 0, end: 10, speaker: 's0' },
+    { start: 10.2, end: 11.4, speaker: 's1' },
+    { start: 40, end: 50, speaker: 's2' },
+  ];
+  const out = smoothTurns(turns, { minTurnSeconds: 0.8, shortTurnSeconds: 1.5 });
+  assert.equal(out.length, 2);
+  assert.equal(out[0].speaker, 's0');
+  assert.equal(out[0].end, 11.4);
+  assert.equal(out[1].speaker, 's2');
+});
+
+test('smoothTurns short-turn rule: only trusts neighbours long enough (>= 3s)', () => {
+  // A: 0-2 (short neighbour), greeting 2.2-3.4, B: 30-40 (long). Closer neighbour A is too
+  // short to be trusted, so the greeting joins B.
+  const turns = [
+    { start: 0, end: 2, speaker: 's0' },
+    { start: 2.2, end: 3.4, speaker: 's1' },
+    { start: 30, end: 40, speaker: 's2' },
+  ];
+  const out = smoothTurns(turns, { minTurnSeconds: 0.8, shortTurnSeconds: 1.5 });
+  assert.equal(out[0].speaker, 's0');
+  assert.equal(out[1].speaker, 's2');
+});
+
+test('smoothTurns keeps the legacy longer-neighbour rule below minTurnSeconds', () => {
+  // 0.5s turn between a 4s and a 6s neighbour takes the longer one (old behaviour).
+  const turns = [
+    { start: 0, end: 4, speaker: 's0' },
+    { start: 4.2, end: 4.7, speaker: 's1' },
+    { start: 4.9, end: 10.9, speaker: 's2' },
+  ];
+  const out = smoothTurns(turns, { minTurnSeconds: 0.8, shortTurnSeconds: 1.5 });
+  // The brief turn joins s2 (longer neighbour); the s0 span stays separate (different speaker).
+  assert.equal(out.length, 2);
+  assert.equal(out[0].speaker, 's0');
+  assert.equal(out[1].speaker, 's2');
+  assert.equal(out[1].start, 4.2);
+});
+
+test('smoothTurns shortTurnSeconds: 0 disables all short-turn smoothing', () => {
+  // The 0.5s turn is exactly what the legacy rule would reassign, but with shortTurnSeconds 0
+  // (len >= 0 is always true) every turn keeps its original speaker untouched.
+  const turns = [
+    { start: 0, end: 4, speaker: 's0' },
+    { start: 4.2, end: 4.7, speaker: 's1' },
+    { start: 4.9, end: 10.9, speaker: 's2' },
+  ];
+  const out = smoothTurns(turns, { minTurnSeconds: 0.8, shortTurnSeconds: 0 });
+  assert.equal(out.length, 3);
+  assert.deepEqual(out.map((t) => t.speaker), ['s0', 's1', 's2']);
+});
+
+test('smoothTurns short-turn rule: a containing neighbour wins via gp = -1', () => {
+  // The greeting sits inside the 8s A turn: gp is clamped to -1 (contained), so A is the closer
+  // neighbour and wins — even though B is longer (the legacy longer-neighbour rule would pick B).
+  const turns = [
+    { start: 0, end: 8, speaker: 's0' },
+    { start: 2, end: 3, speaker: 's1' },
+    { start: 9, end: 20, speaker: 's2' },
+  ];
+  const out = smoothTurns(turns, { minTurnSeconds: 0.8, shortTurnSeconds: 1.5 });
+  assert.equal(out.length, 2);
+  assert.equal(out[0].speaker, 's0');
+  assert.equal(out[0].end, 8);
+  assert.equal(out[1].speaker, 's2');
+});
