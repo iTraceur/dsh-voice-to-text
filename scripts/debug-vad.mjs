@@ -4,10 +4,10 @@ import { readFile } from 'node:fs/promises';
 import { EngineClient } from '../src/host/engine.js';
 import { nodeSpawnFn } from '../src/host/process.js';
 
-const wav = resolve(process.argv[2] ?? '/tmp/dsh-stt-test/dialogue.wav');
+const wav = resolve(process.argv[2] ?? '/tmp/dsh-voice-to-text-test/dialogue.wav');
 const threads = Number(process.argv[3] ?? 4);
-const root = '/tmp/dsh-stt-data/models/models';
-const engine = new EngineClient({ spawn: nodeSpawnFn, workerPath: resolve('src/worker/main.js'), cwd: '/tmp/dsh-stt-data', log: (m) => console.log('[engine]', m) });
+const root = '/tmp/dsh-voice-to-text-data/models/models';
+const engine = new EngineClient({ spawn: nodeSpawnFn, workerPath: resolve('src/worker/main.js'), cwd: '/tmp/dsh-voice-to-text-data', log: (m) => console.log('[engine]', m) });
 const t0 = Date.now();
 const vad = await engine.request('/vad', { model: `${root}/silero-vad/silero_vad.onnx`, wavPath: wav, numThreads: threads }, {});
 console.log('vad', Date.now() - t0, 'ms', vad.spans.map((s) => `${s.start.toFixed(2)}-${s.end.toFixed(2)}`).join(' '));

@@ -48,7 +48,7 @@ export function sendJson(res, status, body, headers = {}) {
 export function sendError(res, e) {
   const err = e instanceof SttError ? e : new SttError('internal', e instanceof Error ? e.message : String(e));
   const status = statusFor(err.code);
-  if (status >= 500) console.error('[dsh-stt]', err.code, err.message, err.details ?? '');
+  if (status >= 500) console.error('[dsh-voice-to-text]', err.code, err.message, err.details ?? '');
   sendJson(res, status, { error: { code: err.code, message: err.message, retryable: err.retryable, ...(err.details ? { details: err.details } : {}) } });
 }
 

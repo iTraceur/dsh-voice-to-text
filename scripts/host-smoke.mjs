@@ -7,10 +7,10 @@ import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { apply } from '../index.js';
 
-const dataRoot = process.argv[2] ?? '/tmp/dsh-stt-host';
+const dataRoot = process.argv[2] ?? '/tmp/dsh-voice-to-text-host';
 const whisperModel = process.argv[3] ?? 'tiny';
 const providerId = process.argv[4] ?? 'local';
-const audio = process.argv[5] ?? '/tmp/dsh-stt-test/dialogue.wav';
+const audio = process.argv[5] ?? '/tmp/dsh-voice-to-text-test/dialogue.wav';
 
 const routes = [];
 const provided = {};
@@ -53,7 +53,7 @@ const ctx = {
 apply(ctx, { dataRoot, modelOrigins: ['https://hf-mirror.com', 'https://huggingface.co'], whisperModel, defaultProvider: providerId, output: { formats: ['md', 'srt', 'json', 'txt'] } });
 await new Promise((r) => setTimeout(r, 300));
 
-const PREFIX = '/api/dsh-stt';
+const PREFIX = '/api/dsh-voice-to-text';
 const server = createServer((req, res) => {
   if (req.url === '/v1/models') { res.setHeader('content-type', 'application/json'); res.end(JSON.stringify({ data: VENDOR_MODELS.map((id) => ({ id })) })); return; }
   const route = routes.find((r) => r.kind === 'prefix' && (req.url === r.path || req.url.startsWith(`${r.path}/`)));

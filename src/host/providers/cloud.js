@@ -227,7 +227,7 @@ export function createVolcengineProvider(fetchImpl = fetch) {
       const request = { model_name: o.job.request.model ?? cfg.model, enable_itn: true, enable_punc: true, show_utterances: true, ...(numSpeakers || o.job.request.diarization !== false ? { enable_speaker_info: true } : {}), ...(cfg.ssdVersion ? { ssd_version: String(cfg.ssdVersion) } : {}) };
       const submit = await fetchImpl(`${baseUrl}/api/v3/auc/bigmodel/submit`, {
         method: 'POST', headers, signal: o.signal,
-        body: JSON.stringify({ user: { uid: 'dsh-stt' }, audio: { url: o.upload.url, format: extname(o.upload.fileName ?? '').slice(1).toLowerCase() || 'wav' }, request }),
+        body: JSON.stringify({ user: { uid: 'dsh-voice-to-text' }, audio: { url: o.upload.url, format: extname(o.upload.fileName ?? '').slice(1).toLowerCase() || 'wav' }, request }),
       });
       const submitted = await submit.json().catch(() => ({}));
       const reqid = submitted.reqid ?? submitted.header?.task_id ?? submitted.task_id;

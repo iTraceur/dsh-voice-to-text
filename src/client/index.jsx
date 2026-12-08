@@ -1,4 +1,4 @@
-// Browser entry of dsh-stt (bundled into client.js by scripts/build-client.mjs).
+// Browser entry of dsh-voice-to-text (bundled into client.js by scripts/build-client.mjs).
 import React from 'react';
 import { App } from './App.jsx';
 import { ErrorBoundary, bindDirectoryPicker } from './components.jsx';
@@ -28,14 +28,14 @@ function Panel() { return <ErrorBoundary><App /></ErrorBoundary>; }
 export function apply(ctx) {
   // Dictionaries attach only while the locale service exists; without it the built-in zh/en fallback is used.
   ctx.inject(['locale'], (scope) => {
-    scope.effect(() => scope.locale.register(NS, dictionaries), 'dsh-stt: dictionaries');
+    scope.effect(() => scope.locale.register(NS, dictionaries), 'dsh-voice-to-text: dictionaries');
     bindTranslate((key, params) => scope.locale.bind(NS)(key, params));
   });
 
   // The host directory picker is optional: without it path fields stay plain text inputs.
   ctx.inject(['uiWorkspace'], (scope) => {
     bindDirectoryPicker(() => scope.uiWorkspace.pickDirectory());
-    scope.effect(() => () => bindDirectoryPicker(null), 'dsh-stt: directory picker');
+    scope.effect(() => () => bindDirectoryPicker(null), 'dsh-voice-to-text: directory picker');
   });
 
   ctx.effect(() => {
@@ -44,7 +44,7 @@ export function apply(ctx) {
     style.textContent = css;
     document.head.appendChild(style);
     return () => style.remove();
-  }, 'dsh-stt: styles');
+  }, 'dsh-voice-to-text: styles');
 
   const slots = ctx.slots;
   if (!slots) return;
@@ -52,10 +52,10 @@ export function apply(ctx) {
   ctx.effect(() => slots.inject('sidebar.panellist', () => slots.register(
     { name: 'sidebar.panellist', id: PANEL_ID, order: 20, label: () => t('entry.label') },
     PanelIcon,
-  )), 'dsh-stt: sidebar entry');
+  )), 'dsh-voice-to-text: sidebar entry');
 
   ctx.effect(() => slots.inject('main', () => slots.register(
     { name: 'main', key: PANEL_ID, children: {}, inject: () => ({}) },
     Panel,
-  )), 'dsh-stt: main panel');
+  )), 'dsh-voice-to-text: main panel');
 }

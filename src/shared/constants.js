@@ -1,9 +1,9 @@
 /** Route prefix registered on the DSH webServer; the browser uses the document-relative form. */
-export const API_PREFIX = '/apidsh-stt';
+export const API_PREFIX = '/apidsh-voice-to-text';
 export const API_ROUTE = API_PREFIX.slice(1);
 
 export const PLUGIN_ID = 'stt-transcriber';
-export const PACKAGE_NAME = 'dsh-stt';
+export const PACKAGE_NAME = 'dsh-voice-to-text';
 export const SERVICE_NAME = 'stt';
 export const PANEL_ID = 'stt-transcriber';
 

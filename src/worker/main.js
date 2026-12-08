@@ -190,10 +190,10 @@ async function handleAsr(body, res) {
           if (seen === undefined || seen === forced) break;
           if (forced !== undefined && corrections >= 1) break;
           if (forced !== undefined) corrections += 1;
-          if (process.env.DSH_STT_WORKER_DEBUG) console.error(`[dsh-stt worker] unit ${i}: auto/forced=${forced} text=${JSON.stringify(text)} -> guess=${seen}`);
+          if (process.env.DSH_STT_WORKER_DEBUG) console.error(`[dsh-voice-to-text worker] unit ${i}: auto/forced=${forced} text=${JSON.stringify(text)} -> guess=${seen}`);
           force(seen);
           text = decodeUnit(u);
-          if (process.env.DSH_STT_WORKER_DEBUG) console.error(`[dsh-stt worker] unit ${i}: re-decoded as ${forced}: ${JSON.stringify(text)}`);
+          if (process.env.DSH_STT_WORKER_DEBUG) console.error(`[dsh-voice-to-text worker] unit ${i}: re-decoded as ${forced}: ${JSON.stringify(text)}`);
         }
       }
       results.push({ start: u.start, end: u.end, speaker: u.speaker, text });

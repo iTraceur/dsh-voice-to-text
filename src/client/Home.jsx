@@ -15,7 +15,7 @@ export function humanDuration(sec) {
 }
 
 /** Per-vendor acknowledgement that audio may be uploaded to it (browser-local, survives reloads). */
-const ACK_KEY = (/** @type {string} */ id) => `dsh-stt.cloud-ok.${id}`;
+const ACK_KEY = (/** @type {string} */ id) => `dsh-voice-to-text.cloud-ok.${id}`;
 export function cloudAcked(/** @type {string} */ id) { try { return globalThis.localStorage?.getItem(ACK_KEY(id)) === '1'; } catch { return false; } }
 export function rememberCloudAck(/** @type {string} */ id) { try { globalThis.localStorage?.setItem(ACK_KEY(id), '1'); } catch { /* no storage: ask again next time */ } }
 

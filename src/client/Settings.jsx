@@ -372,7 +372,7 @@ export function Settings({ section, onSection, onClose, env, config, providers =
       <>
         {!env?.ffmpeg?.ok ? <Callout kind="warn" icon="alert"><strong>{t('settings.env.ffmpeg.missing')}</strong><span>{t('settings.help.ffmpegMissing')}</span></Callout> : null}
         <Block title={t('settings.dataDir')} desc={t('settings.help.dataRoot')}>
-          <PathField ariaLabel={t('settings.field.dataRoot')} value={d.dataRoot} placeholder="~/.dsh/data/dsh-stt" onChange={(v) => change('dataRoot', v)} />
+          <PathField ariaLabel={t('settings.field.dataRoot')} value={d.dataRoot} placeholder="~/.dsh/data/dsh-voice-to-text" onChange={(v) => change('dataRoot', v)} />
           <p className="stt-block-desc">{t('settings.dataDir.note')}</p>
         </Block>
         <Block title={t('settings.limits')} desc={t('settings.help.threads')}>
@@ -682,7 +682,7 @@ export function Settings({ section, onSection, onClose, env, config, providers =
         ))}
         <div className="stt-st-nav-foot">
           <span className="stt-st-nav-label">{t('settings.version')}</span>
-          <span className="stt-mono">dsh-stt 0.1.0</span>
+          <span className="stt-mono">dsh-voice-to-text 0.1.0</span>
         </div>
       </nav>
 

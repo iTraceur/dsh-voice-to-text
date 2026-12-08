@@ -72,7 +72,7 @@ const now = Date.now();
 const sample = {
   id: '5399c39a-ec5b-4aaa-b036-c4c6b79aca85', state: 'done', createdAt: now - 86400000 * 2, updatedAt: now - 3600000, provider: 'paraformer', model: 'paraformer-zh-2023-09-14',
   progress: { phase: 'done', percent: 100 },
-  input: { name: 'dialogue.wav', originalPath: '/tmp/dsh-stt-test/dialogue.wav', size: 2515200, durationSeconds: 28.54 },
+  input: { name: 'dialogue.wav', originalPath: '/tmp/dsh-voice-to-text-test/dialogue.wav', size: 2515200, durationSeconds: 28.54 },
   request: { diarization: true, formats: ['md', 'srt'], language: '', speakerCount: undefined },
   result: { durationSeconds: 28.54, segments: 5, speakers: 2, outputs: [{ format: 'md', path: '/tmp/x.md' }, { format: 'srt', path: '/tmp/x.srt' }], outputDir: '/tmp' },
   error: null,
@@ -108,7 +108,7 @@ const providers = [
   { id: 'volcengine', label: '火山引擎 豆包录音文件识别', cloud: true, input: 'url', credentials: { scope: 'volcengine', configured: false, fields: [] } },
   { id: 'xfyun', label: '讯飞 长语音转写', cloud: true, input: 'direct', credentials: { scope: 'xfyun', configured: false, fields: [] } },
 ];
-const env = { ffmpeg: { ok: true, path: '/opt/homebrew/bin/ffmpeg' }, engine: { state: 'ready' }, dataRoot: '/Users/demo/.dsh/data/dsh-stt', jobsDir: '/Users/demo/.dsh/data/dsh-stt/jobs', outputsDir: '/Users/demo/.dsh/data/dsh-stt/transcripts', threads: 8, activeJobs: 2, queuedJobs: 0 };
+const env = { ffmpeg: { ok: true, path: '/opt/homebrew/bin/ffmpeg' }, engine: { state: 'ready' }, dataRoot: '/Users/demo/.dsh/data/dsh-voice-to-text', jobsDir: '/Users/demo/.dsh/data/dsh-voice-to-text/jobs', outputsDir: '/Users/demo/.dsh/data/dsh-voice-to-text/transcripts', threads: 8, activeJobs: 2, queuedJobs: 0 };
 const config = {
   dataRoot: env.dataRoot, threads: 8, defaultProvider: 'paraformer', defaultLanguage: '', whisperModel: 'small', whisperPinLanguage: true, uploadMaxBytes: 2147483648,
   diarization: { enabled: true, threshold: 0.5, embeddingModel: 'auto', minSpeakers: 1, maxSpeakers: 10 },

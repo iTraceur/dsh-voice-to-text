@@ -1,5 +1,5 @@
 // End-to-end smoke test of the local pipeline without DSH: node scripts/smoke.mjs <audio> [provider] [model]
-// Downloads the needed models into /tmp/dsh-stt-data and prints the transcript.
+// Downloads the needed models into /tmp/dsh-voice-to-text-data and prints the transcript.
 import { mkdir } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { EngineClient } from '../src/host/engine.js';
@@ -15,7 +15,7 @@ import { render } from '../src/shared/formats.js';
 const [audio, providerId = 'local', model = 'tiny'] = process.argv.slice(2);
 if (!audio) { console.error('usage: node scripts/smoke.mjs <audio> [local|paraformer] [whisper model]'); process.exit(2); }
 
-const dataRoot = process.env.STT_DATA_ROOT ?? '/tmp/dsh-stt-data';
+const dataRoot = process.env.STT_DATA_ROOT ?? '/tmp/dsh-voice-to-text-data';
 await mkdir(dataRoot, { recursive: true });
 const log = (msg, err) => (err ? console.error('[smoke]', msg, err) : console.log('[smoke]', msg));
 const config = resolveConfig({

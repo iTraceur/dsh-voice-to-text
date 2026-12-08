@@ -10,7 +10,7 @@ child.stderr.on('data', (d) => process.stderr.write(d));
 const port = await new Promise((r) => child.stdout.once('data', (d) => r(JSON.parse(d.toString().trim().split('\n')[0]).port)));
 const wav = process.argv[2];
 const engine = process.argv[3] ?? 'whisper';
-const models = '/tmp/dsh-stt-data/models';
+const models = '/tmp/dsh-voice-to-text-data/models';
 const body = engine === 'whisper'
   ? { engine, files: { encoder: `${models}/whisper-small-int8/small-encoder.int8.onnx`, decoder: `${models}/whisper-small-int8/small-decoder.int8.onnx`, tokens: `${models}/whisper-small-int8/small-tokens.txt` }, wavPath: wav, language: '', pinLanguage: true, numThreads: 4, units: JSON.parse(process.argv[4]) }
   : { engine, files: { model: `${models}/paraformer-zh-2023-09-14/model.int8.onnx`, tokens: `${models}/paraformer-zh-2023-09-14/tokens.txt` }, wavPath: wav, numThreads: 4, units: JSON.parse(process.argv[4]), chunkSeconds: 15 };

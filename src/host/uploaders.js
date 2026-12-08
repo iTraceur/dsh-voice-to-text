@@ -85,7 +85,7 @@ export function createS3Uploader(cfg, cred, fetchImpl = fetch) {
   const endpoint = cfg.endpoint.replace(/\/$/, '');
   const region = cfg.region || 'us-east-1';
   /** @param {string} jobId @param {string} fileName */
-  const keyFor = (jobId, fileName) => `dsh-stt/${jobId}/${fileName.replace(/[^\w.\-]+/g, '_').slice(-120)}`;
+  const keyFor = (jobId, fileName) => `dsh-voice-to-text/${jobId}/${fileName.replace(/[^\w.\-]+/g, '_').slice(-120)}`;
 
   return {
     id: 's3',

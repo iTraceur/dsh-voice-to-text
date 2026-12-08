@@ -1,4 +1,4 @@
-// Shared primitives for the dsh-stt panel.
+// Shared primitives for the dsh-voice-to-text panel.
 // Visual language: ink-on-paper editorial workspace — host theme tokens for colour, a serif display face for
 // headings, monospace for timecodes, motion driven by the token curves/timings declared in styles.css.
 import React, { Component, useEffect, useRef, useState } from 'react';
@@ -365,7 +365,7 @@ export function Toast({ toast }) {
 export class ErrorBoundary extends Component {
   constructor(props) { super(props); this.state = { error: null }; }
   static getDerivedStateFromError(error) { return { error }; }
-  componentDidCatch(error, info) { console.error('[dsh-stt] panel crashed:', error, info); }
+  componentDidCatch(error, info) { console.error('[dsh-voice-to-text] panel crashed:', error, info); }
   render() {
     const { error } = this.state;
     if (!error) return this.props.children;

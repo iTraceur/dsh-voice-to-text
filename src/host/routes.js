@@ -1,5 +1,5 @@
 /**
- * HTTP API under `/api/dsh-stt` (design §7). One prefix route; dispatch on the remainder of the pathname.
+ * HTTP API under `/api/dsh-voice-to-text` (design §7). One prefix route; dispatch on the remainder of the pathname.
  * Every handler starts with the DSH trust check (`ctx.connection.requestRejection`) like the built-in routes do.
  */
 import { createWriteStream } from 'node:fs';

@@ -11,7 +11,7 @@ const num = (fallback, min, max, step = 0.1) => Schema.number().min(min).max(max
 const nat = (fallback, min, max) => Schema.natural().min(min).max(max).default(fallback);
 
 export const Config = Schema.object({
-  dataRoot: Schema.string().description('Where models, uploads, transcripts and job state live. Empty = ~/.dsh/data/dsh-stt.').default(''),
+  dataRoot: Schema.string().description('Where models, uploads, transcripts and job state live. Empty = ~/.dsh/data/dsh-voice-to-text.').default(''),
   threads: nat(4, 1, 32).description('ONNX Runtime intra-op threads for local models (0 = auto).'),
   defaultProvider: provider(['local', 'paraformer', 'openai', 'dashscope', 'volcengine', 'xfyun']).default('local'),
   defaultLanguage: Schema.string().description('Default language hint for Whisper (ISO code such as zh, en, ja). Empty = detect automatically and keep one language for the whole recording.').default(''),
@@ -43,7 +43,7 @@ export const Config = Schema.object({
 
   output: Schema.object({
     formats: Schema.array(Schema.union(['md', 'srt', 'txt', 'json'])).description('Files written next to transcript.json.').default(['md']),
-    dir: Schema.string().description('Transcript output directory. Empty = ~/.dsh/data/dsh-stt/transcripts.').default(''),
+    dir: Schema.string().description('Transcript output directory. Empty = ~/.dsh/data/dsh-voice-to-text/transcripts.').default(''),
     timestamps: Schema.union(['segment', 'none']).description('Timestamps in the Markdown export.').default('segment'),
     srtSpeakerPrefix: Schema.string().description('Speaker prefix per SRT cue ("name: ", "[name] " or empty).').default('name: '),
   }),

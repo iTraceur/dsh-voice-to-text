@@ -1,4 +1,4 @@
-# dsh-stt bundle patch: inserts the transcriber plugin row into the
+# dsh-voice-to-text bundle patch: inserts the transcriber plugin row into the
 # web profile roster. The row is a bare plugin by package name: the node half
 # (exports ".") runs in the host process (routes, tools, job queue, worker),
 # and the `dsh.client` declaration in package.json makes the browser half
@@ -6,4 +6,4 @@
 # settings card).
 - insert:
     - id: stt-transcriber
-      name: 'dsh-stt'
+      name: 'dsh-voice-to-text'

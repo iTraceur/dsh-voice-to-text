@@ -1,7 +1,7 @@
 /**
- * dsh-stt — speech → speaker-separated transcript plugin for DeepSeek Harness.
+ * dsh-voice-to-text — speech → speaker-separated transcript plugin for DeepSeek Harness.
  * Host entry: wires config, storage, the sherpa-onnx engine worker, the pipeline, the HTTP API and the Agent tools.
- * Design: docs/plans/2026-12-06-dsh-stt-design.md
+ * Design: docs/plans/2026-12-06-dsh-voice-to-text-design.md
  */
 import { mkdir } from 'node:fs/promises';
 import { homedir } from 'node:os';
@@ -36,14 +36,14 @@ function logger(ctx) {
   let base = console;
   try { if (ctx.logger && typeof ctx.logger.error === 'function') base = ctx.logger; } catch { /* logger not available */ }
   const line = typeof base.log === 'function' ? base.log.bind(base) : typeof base.info === 'function' ? base.info.bind(base) : console.log.bind(console);
-  return /** @type {(msg: string, err?: unknown) => void} */ ((msg, err) => (err ? base.error(`[dsh-stt] ${msg}`, err) : line(`[dsh-stt] ${msg}`)));
+  return /** @type {(msg: string, err?: unknown) => void} */ ((msg, err) => (err ? base.error(`[dsh-voice-to-text] ${msg}`, err) : line(`[dsh-voice-to-text] ${msg}`)));
 }
 
 /** @param {any} ctx @param {any} rawConfig */
 export function apply(ctx, rawConfig) {
   const config = resolveConfig(rawConfig);
   const log = logger(ctx);
-  const dataRoot = resolve(expandHome(config.dataRoot) || join(homedir(), '.dsh', 'data', 'dsh-stt'));
+  const dataRoot = resolve(expandHome(config.dataRoot) || join(homedir(), '.dsh', 'data', 'dsh-voice-to-text'));
   const jobsDir = join(dataRoot, 'jobs');
   const spawn = dshSpawnFn(ctx.subprocess);
   const fetchImpl = fetch;

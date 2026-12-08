@@ -1,7 +1,7 @@
 // DOM-level client check: mounts the built client.js (the exact artifact the GUI loads) in jsdom against the real
 // Host entry running on a local HTTP server, lets its effects run with real API data, clicks through the job list,
 // the transcript view and the settings tab, and reports every error React or the page logs.
-// Usage: node scripts/dom-smoke.mjs [dataRoot=/tmpdsh-stt-host] [whisperModel=tiny] [audio=/tmpdsh-stt-test/dialogue.wav]
+// Usage: node scripts/dom-smoke.mjs [dataRoot=/tmpdsh-voice-to-text-host] [whisperModel=tiny] [audio=/tmpdsh-voice-to-text-test/dialogue.wav]
 import { spawn as nodeSpawn } from 'node:child_process';
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
@@ -11,9 +11,9 @@ import { join, resolve } from 'node:path';
 import { JSDOM } from 'jsdom';
 import { apply } from '../index.js';
 
-const dataRoot = process.argv[2] ?? '/tmpdsh-stt-host';
+const dataRoot = process.argv[2] ?? '/tmpdsh-voice-to-text-host';
 const whisperModel = process.argv[3] ?? 'tiny';
-const audio = process.argv[4] ?? '/tmpdsh-stt-test/dialogue.wav';
+const audio = process.argv[4] ?? '/tmpdsh-voice-to-text-test/dialogue.wav';
 
 // ───────────────────────── real Host entry on a fake cordis context (same harness as host-smoke.mjs) ─────────────────────────
 const routes = [];
@@ -52,7 +52,7 @@ const hostCtx = {
 apply(hostCtx, { dataRoot, modelOrigins: ['https://hf-mirror.com', 'https://huggingface.co'], whisperModel, defaultProvider: 'local', output: { formats: ['md', 'srt', 'json', 'txt'] } });
 await new Promise((r) => setTimeout(r, 300));
 
-const PREFIX = '/apidsh-stt';
+const PREFIX = '/apidsh-voice-to-text';
 const server = createServer((req, res) => {
   const route = routes.find((r) => r.kind === 'prefix' && (req.url === r.path || req.url.startsWith(`${r.path}/`)));
   if (!route) { res.statusCode = 404; res.end('no route'); return; }
@@ -121,7 +121,7 @@ let failures = 0;
 const check = (ok, what) => { console.log(`${ok ? '  ✓' : '  ✗'} ${ok ? '' : ' '}${what}`); if (!ok) failures++; };
 
 console.log('client registration');
-check(loaded.id === 'dsh-stt', `module id: ${loaded.id}`);
+check(loaded.id === 'dsh-voice-to-text', `module id: ${loaded.id}`);
 const main = registrations.find((r) => r.options.name === 'main');
 check(main?.options.key === 'stt-transcriber', `main keyed slot: ${main?.options.key}`);
 check(registrations.some((r) => r.options.name === 'sidebar.panellist' && r.options.id === 'stt-transcriber'), 'sidebar.panellist entry');
@@ -175,7 +175,7 @@ for (let i = 0; i < sectionNames.length; i += 1) {
 if (text().includes('错误')) {
   // Diagnose the rejected loader: replay its steps inside the page and surface the stack.
   const probe = await window.eval(`(async () => { const out = []; for (const path of ['config', 'env', 'providers', 'credentials', 'models']) {
-    try { const res = await fetch('apidsh-stt/' + path); const body = await res.json(); out.push(path + ' ok ' + JSON.stringify(body).length); }
+    try { const res = await fetch('apidsh-voice-to-text/' + path); const body = await res.json(); out.push(path + ' ok ' + JSON.stringify(body).length); }
     catch (error) { out.push(path + ' ERR ' + (error?.stack ?? error)); } }
     try { structuredClone({ a: 1 }); out.push('structuredClone ok'); } catch (error) { out.push('structuredClone ERR ' + (error?.stack ?? error)); } return out.join(' | '); })()`);
   console.log(`      probe: ${probe}`);

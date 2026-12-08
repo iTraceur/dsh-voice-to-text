@@ -14,7 +14,7 @@ const root = path.resolve(fileURLToPath(new URL('..', import.meta.url)));
 const require = createRequire(import.meta.url);
 const { chromium } = require('playwright-core');
 const OUT = path.join(root, '.shots');
-const AUDIO = '/tmp/dsh-stt-test/dialogue.wav';
+const AUDIO = '/tmp/dsh-voice-to-text-test/dialogue.wav';
 const WIDTH = Number(process.env.STT_SHOT_WIDTH || 1440);
 const HEIGHT = Number(process.env.STT_SHOT_HEIGHT || 900);
 
@@ -32,7 +32,7 @@ const home = process.env.HOME || '~';
 const resolveFrom = (req, id) => { try { return req.resolve(id); } catch { return undefined; } };
 // `exports` in react 18.3.1 hides ./umd, so locate the package root and read the file next to it.
 const packageFile = (name, file) => {
-  const candidates = [require, ...['profiles/web', 'profiles', 'profiles/desktop'].map((dir) => createRequire(path.join(home, '.dsh', dir, 'node_modules/dsh-stt-resolve.cjs')))];
+  const candidates = [require, ...['profiles/web', 'profiles', 'profiles/desktop'].map((dir) => createRequire(path.join(home, '.dsh', dir, 'node_modules/dsh-voice-to-text-resolve.cjs')))];
   for (const req of candidates) {
     const entry = resolveFrom(req, name);
     const found = entry ? path.join(path.dirname(entry), file) : undefined;
@@ -48,7 +48,7 @@ const reactDomJs = await readFile(reactDomPath, 'utf8');
 const baseCss = themeCss('base.css', '/tmp/dsw-base.css');
 const dpCss = themeCss('design-platform.css', '/tmp/dsw-dp.css');
 
-const html = `<!doctype html><html lang="zh-CN" data-platform="darwin"><head><meta charset="utf-8"><title>dsh-stt</title>
+const html = `<!doctype html><html lang="zh-CN" data-platform="darwin"><head><meta charset="utf-8"><title>dsh-voice-to-text</title>
 <link rel="stylesheet" href="/theme/base.css"><link rel="stylesheet" href="/theme/dp.css">
 <style>html,body,#root{height:100%;margin:0}:root{--dsh-frame-leading-clearance:${process.env.STT_CLEARANCE ?? '72px'}}</style>
 </head><body><div id="root"></div>
@@ -74,7 +74,7 @@ const credentials = Object.fromEntries(fx.providers.filter((p) => p.credentials.
 const json = (res, body, status = 200) => { res.statusCode = status; res.setHeader('content-type', 'application/json; charset=utf-8'); res.end(JSON.stringify(body)); };
 
 function handleApi(pathname, res) {
-  const rest = pathname.replace(/^\/api\/dsh-stt\/?/, '');
+  const rest = pathname.replace(/^\/api\/dsh-voice-to-text\/?/, '');
   const parts = rest.split('/').filter(Boolean);
   if (rest === '' || rest === 'env') return json(res, { ...fx.env });
   if (rest === 'config') return json(res, { config: fx.config });
@@ -109,7 +109,7 @@ const server = http.createServer(async (req, res) => {
   if (pathname === '/theme/dp.css') return send('text/css; charset=utf-8', dpCss);
   if (pathname === '/zh.json') return send('application/json', JSON.stringify(dictionaries.zh));
   if (pathname === '/favicon.ico') { res.statusCode = 204; return res.end(); }
-  if (pathname.startsWith('/api/dsh-stt')) { req.resume(); return handleApi(pathname, res); }
+  if (pathname.startsWith('/api/dsh-voice-to-text')) { req.resume(); return handleApi(pathname, res); }
   res.statusCode = 404; res.end('not found');
 });
 await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));

@@ -4,7 +4,7 @@ const H = 3600000;
 
 export const env = { storage: false, aliyunTemp: true,
   ffmpeg: { ok: true, path: '/opt/homebrew/bin/ffmpeg' }, engine: { state: 'ready' },
-  dataRoot: '/Users/demo/.dsh/data/dsh-stt', jobsDir: '/Users/demo/.dsh/data/dsh-stt/jobs', outputsDir: '/Users/demo/.dsh/data/dsh-stt/transcripts',
+  dataRoot: '/Users/demo/.dsh/data/dsh-voice-to-text', jobsDir: '/Users/demo/.dsh/data/dsh-voice-to-text/jobs', outputsDir: '/Users/demo/.dsh/data/dsh-voice-to-text/transcripts',
   threads: 8, platform: 'darwin', arch: 'arm64', nodeVersion: 'v24.11.0', activeJobs: 2, queuedJobs: 1,
 };
 
@@ -51,7 +51,7 @@ export const sample = {
   progress: { phase: 'done', percent: 100 },
   input: { name: '产品周会-录制.wav', originalPath: '/Users/demo/Downloads/产品周会-录制.wav', size: 481689600, durationSeconds: 3725.2 },
   request: { diarization: true, formats: ['md', 'srt'], language: '', speakerCount: undefined },
-  result: { model: 'paraformer-zh-2023-09-14', durationSeconds: 3725.2, segments: 214, speakers: 3, elapsedMs: 84000, transcriptPath: '/Users/demo/.dsh/data/dsh-stt/transcripts/产品周会-录制.json', outputs: [{ format: 'md', path: '/Users/demo/.dsh/data/dsh-stt/transcripts/产品周会-录制.md' }, { format: 'srt', path: '/Users/demo/.dsh/data/dsh-stt/transcripts/产品周会-录制.srt' }], outputDir: '/Users/demo/.dsh/data/dsh-stt/transcripts' },
+  result: { model: 'paraformer-zh-2023-09-14', durationSeconds: 3725.2, segments: 214, speakers: 3, elapsedMs: 84000, transcriptPath: '/Users/demo/.dsh/data/dsh-voice-to-text/transcripts/产品周会-录制.json', outputs: [{ format: 'md', path: '/Users/demo/.dsh/data/dsh-voice-to-text/transcripts/产品周会-录制.md' }, { format: 'srt', path: '/Users/demo/.dsh/data/dsh-voice-to-text/transcripts/产品周会-录制.srt' }], outputDir: '/Users/demo/.dsh/data/dsh-voice-to-text/transcripts' },
   speakerNames: { spk_0: '主持人', spk_2: 'Vincent' },
   error: null,
   timings: { queuedAt: now - 3 * H, startedAt: now - 3 * H + 1200, finishedAt: now - 3 * H + 95000 },

@@ -1,20 +1,20 @@
-# dsh-stt — 语音转逐字稿
+# dsh-voice-to-text — 语音转逐字稿
 
 **把会议、访谈、播客、通话录音变成带说话人分离、带时间戳的逐字稿。**
 
 本地离线识别（Whisper / Paraformer，纯 sherpa-onnx，无需 Python）· 云端 ASR（OpenAI 兼容接口、阿里云百炼、火山引擎、讯飞）· 说话人分离 · 播放器逐句跟读 · md / srt / txt / json 导出 · Agent 工具
 
-[![DeepSeek Harness 0.2.x](https://img.shields.io/badge/DeepSeek%20Harness-0.2.x-111?style=flat-square)](https://github.com/deepseek-ai/deepseek-harness) [![npm](https://img.shields.io/badge/npm-dsh--stt-CB3837?style=flat-square)](https://www.npmjs.com/package/dsh-stt) [![MIT](https://img.shields.io/badge/License-MIT-111?style=flat-square)](LICENSE)
+[![DeepSeek Harness 0.2.x](https://img.shields.io/badge/DeepSeek%20Harness-0.2.x-111?style=flat-square)](https://github.com/deepseek-ai/deepseek-harness) [![npm](https://img.shields.io/badge/npm-dsh--stt-CB3837?style=flat-square)](https://www.npmjs.com/package/dsh-voice-to-text) [![MIT](https://img.shields.io/badge/License-MIT-111?style=flat-square)](LICENSE)
 
-dsh-stt 是一个 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 插件。拖入一个音频/视频文件，选一个识别引擎，得到一份可校对、可跳播、可导出的逐字稿；也可以让 Agent 直接用 `transcribe_audio` 处理本地路径或下载链接。所有本地识别都在你的电脑上完成，音频不出机器。
+dsh-voice-to-text 是一个 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 插件。拖入一个音频/视频文件，选一个识别引擎，得到一份可校对、可跳播、可导出的逐字稿；也可以让 Agent 直接用 `transcribe_audio` 处理本地路径或下载链接。所有本地识别都在你的电脑上完成，音频不出机器。
 
 | 首页 · 转写编排 | 阅读器 · 逐句跟读 |
 | --- | --- |
-| ![首页：拖入文件、选引擎、开始转写](https://raw.githubusercontent.com/iTraceur/dsh-stt/main/assets/home-light.png) | ![阅读器：播放器与说话人着色的逐句文本](https://raw.githubusercontent.com/iTraceur/dsh-stt/main/assets/reader-playing.png) |
+| ![首页：拖入文件、选引擎、开始转写](https://raw.githubusercontent.com/iTraceur/dsh-voice-to-text/main/assets/home-light.png) | ![阅读器：播放器与说话人着色的逐句文本](https://raw.githubusercontent.com/iTraceur/dsh-voice-to-text/main/assets/reader-playing.png) |
 | **任务进度 · 阶段卡** | **设置 · 语音模型** |
-| ![进行中：探测到导出的阶段进度](https://raw.githubusercontent.com/iTraceur/dsh-stt/main/assets/progress-light.png) | ![设置：模型清单与就地下载](https://raw.githubusercontent.com/iTraceur/dsh-stt/main/assets/settings-engines-light.png) |
+| ![进行中：探测到导出的阶段进度](https://raw.githubusercontent.com/iTraceur/dsh-voice-to-text/main/assets/progress-light.png) | ![设置：模型清单与就地下载](https://raw.githubusercontent.com/iTraceur/dsh-voice-to-text/main/assets/settings-engines-light.png) |
 | **暗色主题 · 首页** | **设置 · 云端引擎凭据** |
-| ![暗色主题下的首页](https://raw.githubusercontent.com/iTraceur/dsh-stt/main/assets/home-dark.png) | ![设置：云端引擎与凭据](https://raw.githubusercontent.com/iTraceur/dsh-stt/main/assets/settings-engines-cloud-light.png) |
+| ![暗色主题下的首页](https://raw.githubusercontent.com/iTraceur/dsh-voice-to-text/main/assets/home-dark.png) | ![设置：云端引擎与凭据](https://raw.githubusercontent.com/iTraceur/dsh-voice-to-text/main/assets/settings-engines-cloud-light.png) |
 
 界面跟随 DSH 主题令牌（`--dsw-*` / `--ds-*`），自动适配明暗；只用宿主字体，不引入外部资源。
 
@@ -33,11 +33,11 @@ dsh-stt 是一个 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-har
 
 ## 快速开始
 
-在 DeepSeek Harness 的「插件」→「添加插件」中输入 **`dsh-stt`** 安装，重启后从左侧边栏打开「语音转逐字稿」。也可以用命令行：
+在 DeepSeek Harness 的「插件」→「添加插件」中输入 **`dsh-voice-to-text`** 安装，重启后从左侧边栏打开「语音转逐字稿」。也可以用命令行：
 
 ```bash
-dsh plugin --profile desktop add dsh-stt   # 桌面版（安装前退出 DSH，安装后重新打开）
-dsh plugin --profile web add dsh-stt       # 网页版（安装后重启 dsh web）
+dsh plugin --profile desktop add dsh-voice-to-text   # 桌面版（安装前退出 DSH，安装后重新打开）
+dsh plugin --profile web add dsh-voice-to-text       # 网页版（安装后重启 dsh web）
 ```
 
 - **ffmpeg**：自动处理，无需配置——随包自带全平台预编译二进制（`@ffmpeg-installer/ffmpeg` 覆盖 macOS arm64/x64、Linux x64/arm/arm64、Windows x64/ia32），找不到时退回系统 PATH 里的 `ffmpeg`；两者都不可用时任务报 `env/ffmpeg-missing`，装一个 ffmpeg（macOS `brew install ffmpeg`、Windows `winget install ffmpeg`、Linux 用发行版包管理器）后重启 DSH 即可。
@@ -85,7 +85,7 @@ dsh plugin --profile web add dsh-stt       # 网页版（安装后重启 dsh web
 ## 数据布局
 
 ```
-<dataRoot>/                      默认 ~/.dsh/data/dsh-stt
+<dataRoot>/                      默认 ~/.dsh/data/dsh-voice-to-text
 ├── models/<model-dir>/          已下载的 ONNX 模型
 ├── uploads/                     页面上传的临时文件（提交后即删除）
 ├── transcripts/                 默认输出目录
