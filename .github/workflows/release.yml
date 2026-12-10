@@ -107,6 +107,9 @@ jobs:
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
 
+      - name: Generate release notes
+        run: node scripts/release-notes.mjs "$GITHUB_REF_NAME" release-notes.md
+
       - name: Create GitHub Release with the tarball
         env:
           GH_TOKEN: ${{ github.token }}
@@ -116,4 +119,4 @@ jobs:
           args=()
           [[ "$GITHUB_REF_NAME" != *-* ]] || args+=(--prerelease)
           gh release create "$GITHUB_REF_NAME" "${packages[0]}" \
-            --verify-tag --title "$GITHUB_REF_NAME" --generate-notes "${args[@]}"
+            --verify-tag --title "$GITHUB_REF_NAME" --notes-file release-notes.md "${args[@]}"
