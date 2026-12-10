@@ -83,7 +83,9 @@ if (groups.size) {
   }
 }
 
-parts.push(`**Full Changelog**: ${prev || '初版'}…${tag} · ${lines.length} commit${lines.length > 1 ? 's' : ''}\n`);
+const repoSlug = pkg.repository?.url?.match(/github\.com[/:]([\w.-]+\/[\w.-]+?)(?:\.git)?$/)?.[1] ?? '';
+const compare = repoSlug ? `https://github.com/${repoSlug}/compare/${prev}...${tag}` : `${prev}...${tag}`;
+parts.push(`**Full Changelog**: [${prev}...${tag}](${compare}) · ${lines.length} commit${lines.length > 1 ? 's' : ''}\n`);
 
 const notes = parts.join('\n');
 if (out) {
