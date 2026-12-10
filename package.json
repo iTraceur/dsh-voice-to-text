@@ -1,6 +1,6 @@
 {
   "name": "dsh-voice-to-text",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "DeepSeek Harness 插件「语音转逐字稿」：本地 Whisper / Paraformer（sherpa-onnx 离线）或云端 ASR，把音频/视频转成带说话人分离、带时间戳的逐字稿，含工作台、播放器与 Agent 工具。",
   "keywords": [
     "stt",
