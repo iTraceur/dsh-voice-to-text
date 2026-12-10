@@ -15,7 +15,7 @@ async function readAll(res) {
   return Buffer.concat(chunks).toString('utf8');
 }
 
-/** @typedef {{ type: 'progress', index: number, total: number } | { type: 'done', segments: any[] } | { type: 'error', error: { code: string, message: string } } } AsrLine */
+/** @typedef {{ type: 'progress', done: number, total: number } | { type: 'done', segments: any[] } | { type: 'error', error: { code: string, message: string } } } AsrLine */
 
 export class EngineClient {
   /**
@@ -34,8 +34,14 @@ export class EngineClient {
     this.ready = undefined;
     /** @type {Promise<{ port: number, token: string }> | undefined} */
     this.starting = undefined;
+    /** @type {AbortSignal[]} caller signals attached to the in-flight start */
+    this.startSignals = [];
+    /** @type {(() => void) | undefined} derived-abort hook shared by the tracked caller signals */
+    this.callerAbort = undefined;
     /** @type {ReturnType<typeof setTimeout> | undefined} */
     this.idleTimer = undefined;
+    /** @type {number} in-flight request() calls; the idle stop only arms when this is 0 */
+    this.activeRequests = 0;
     this.lastStderr = '';
     this.state = 'stopped';
   }
@@ -46,16 +52,42 @@ export class EngineClient {
   }
 
   /**
-   * Make sure a ready worker exists. Concurrent callers share one start.
+   * Make sure a ready worker exists. Concurrent callers share one start: a caller's own abort
+   * fails only its own await, and the start itself is cancelled only once every caller that
+   * joined it has aborted (a plain shared signal would let the first canceller kill the rest).
    * @param {AbortSignal} [signal]
    * @returns {Promise<{ port: number, token: string }>}
    */
   async ensure(signal) {
     if (this.ready && this.proc) return this.ready;
+    if (signal?.aborted) throw toSttError(signal.reason ?? new Error('aborted'), 'job/cancelled');
     if (!this.starting) {
-      this.starting = this.start(signal).finally(() => { this.starting = undefined; });
+      // Derived signal: fires only when every tracked caller signal has aborted.
+      const controller = new AbortController();
+      this.callerAbort = () => { if (this.startSignals.every((s) => s.aborted)) controller.abort(); };
+      if (signal) this.startSignals.push(signal);
+      for (const s of this.startSignals) s.addEventListener('abort', this.callerAbort);
+      this.starting = this.start(controller.signal).finally(() => {
+        for (const s of this.startSignals) s.removeEventListener('abort', this.callerAbort);
+        this.startSignals = [];
+        this.starting = undefined;
+        this.callerAbort = undefined;
+      });
+    } else if (signal) {
+      // Late joiner (M2): track the signal and wire the same derived-abort hook, so a start
+      // whose every caller has aborted still cancels — including when this caller aborts last.
+      this.startSignals.push(signal);
+      signal.addEventListener('abort', this.callerAbort);
     }
-    return this.starting;
+    if (!signal) return this.starting;
+    // This caller's await rejects on its own cancel even while the shared start keeps going.
+    return new Promise((resolve, reject) => {
+      const onAbort = () => reject(toSttError(signal.reason ?? new Error('aborted'), 'job/cancelled'));
+      if (signal.aborted) { onAbort(); return; }
+      const settle = (/** @type {(v: any) => void} */ fn) => (/** @type {any} */ v) => { signal.removeEventListener('abort', onAbort); fn(v); };
+      signal.addEventListener('abort', onAbort, { once: true });
+      this.starting.then(settle(resolve), settle(reject));
+    });
   }
 
   /** @param {AbortSignal} [signal] */
@@ -130,7 +162,7 @@ export class EngineClient {
     }
   }
 
-  /** Restart the worker when the plugin is idle (for example after a config change). */
+  /** Tear the worker down after `idleMs` without traffic: native inference holds real memory, and a fresh start is cheap. */
   scheduleIdleStop() {
     clearTimeout(this.idleTimer);
     if (!this.proc) return;
@@ -139,13 +171,33 @@ export class EngineClient {
   }
 
   /**
+   * Run one engine request with idle tracking: the worker is recycled only once no request
+   * is in flight and `idleMs` has passed.
    * @template T
    * @param {string} path
    * @param {any} body
-   * @param {{ signal?: AbortSignal, onProgress?: (ratio: number, extra?: Record<string, any>) => void, onLine?: (line: AsrLine) => void, timeoutMs?: number }} [options]
+   * @param {{ signal?: AbortSignal, onProgress?: (ratio: number, extra?: Record<string, any>) => void, timeoutMs?: number }} [options]
    * @returns {Promise<T>}
    */
   async request(path, body, options = {}) {
+    clearTimeout(this.idleTimer);
+    this.activeRequests += 1;
+    try {
+      return await this.send(path, body, options);
+    } finally {
+      this.activeRequests -= 1;
+      if (this.activeRequests === 0) this.scheduleIdleStop();
+    }
+  }
+
+  /**
+   * @template T
+   * @param {string} path
+   * @param {any} body
+   * @param {{ signal?: AbortSignal, onProgress?: (ratio: number, extra?: Record<string, any>) => void, timeoutMs?: number }} [options]
+   * @returns {Promise<T>}
+   */
+  async send(path, body, options = {}) {
     const { signal } = options;
     const { port, token } = await this.ensure(signal);
     const payload = JSON.stringify(body);
@@ -175,18 +227,19 @@ export class EngineClient {
       const err = toSttError(e, signal?.aborted ? 'job/cancelled' : 'engine/request-failed');
       // Loopback HTTP should never fail while the worker is healthy. When it does, the worker is
       // still running a blocking native decode we can no longer reach — tear it down so a failed
-      // job does not keep burning CPU until the whole file finishes.
-      if (err.code !== 'job/cancelled') {
-        err.details = { ...(err.details ?? {}), stderr: this.lastStderr.slice(-2000) };
-        void this.stop();
-      }
+      // job does not keep burning CPU until the whole file finishes. A cancelled diarize needs the
+      // same teardown: offlineSpeakerDiarizationProcessAsync runs on a native thread that cannot
+      // be interrupted, so the only way to actually stop the compute is to drop the worker
+      // (a later request simply respawns it and reloads the cached models).
+      if (err.code !== 'job/cancelled') err.details = { ...(err.details ?? {}), stderr: this.lastStderr.slice(-2000) };
+      if (err.code !== 'job/cancelled' || path === '/diarize') void this.stop();
       throw err;
     }
     if (res.statusCode !== 200) {
       const text = await readAll(res);
-      let payload;
-      try { payload = JSON.parse(text); } catch { payload = undefined; }
-      if (payload?.error) throw new SttError(payload.error.code ?? 'engine/failed', payload.error.message ?? 'engine error', { details: payload.error.stack });
+      let parsed;
+      try { parsed = JSON.parse(text); } catch { parsed = undefined; }
+      if (parsed?.error) throw new SttError(parsed.error.code ?? 'engine/failed', parsed.error.message ?? 'engine error', { details: parsed.error.stack });
       throw new SttError('engine/request-failed', `engine responded ${res.statusCode}: ${text.slice(0, 500)}`);
     }
     const type = String(res.headers['content-type'] ?? '');
@@ -213,12 +266,18 @@ export class EngineClient {
           try { parsed = JSON.parse(line); } catch { continue; }
           if (parsed.type === 'error') failure = new SttError(parsed.error?.code ?? 'engine/failed', parsed.error?.message ?? 'engine error');
           else if (parsed.type === 'done') done = parsed;
-          else if (parsed.type === 'progress' && parsed.done != null && parsed.total > 0) options.onProgress?.(parsed.done / parsed.total, { done: parsed.done, total: parsed.total });
-          else options.onLine?.(parsed);
+          else if (parsed.type === 'progress' && parsed.done != null && parsed.total > 0) options.onProgress?.(parsed.done / parsed.total, { unit: parsed.done, unitTotal: parsed.total });
         }
       }
     } catch (e) {
-      if (signal?.aborted) throw new SttError('job/cancelled', 'cancelled');
+      // Cancel must ALSO tear the worker down here: progress lines only flow after the response
+      // head, so this catch is exactly where a mid-diarize cancel lands — and the native
+      // diarization thread cannot be interrupted any other way. Missing this made a late cancel
+      // leave the job crunching to completion in the background.
+      if (signal?.aborted) {
+        if (path === '/diarize') void this.stop();
+        throw new SttError('job/cancelled', 'cancelled');
+      }
       // Same rationale as the fetch above: the stream broke mid-run, so stop the worker's native
       // decode instead of leaving it grinding through the remaining units in the background.
       void this.stop();

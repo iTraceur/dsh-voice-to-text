@@ -3,7 +3,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { api } from './api.js';
 import { t } from './i18n.js';
 import { ACTIVE_STATES, CLOUD_PROVIDERS } from '../shared/index.js';
-import { Button, Dialog, Icon, IconButton, Pill, Spinner, Toast, bytes, clock, cx, dayLabel, stamp, engineLabel } from './components.jsx';
+import { Button, Dialog, HitOverlay, Icon, IconButton, Pill, Spinner, Toast, bytes, clock, cx, dayLabel, onTablistKeyDown, stamp, engineLabel } from './components.jsx';
 import { cloudAcked, Failed, Home, Progress, pct, relayFor, rememberCloudAck } from './Home.jsx';
 import { Transcript } from './Transcript.jsx';
 import { Settings } from './Settings.jsx';
@@ -12,18 +12,26 @@ const ACCEPTED = /\.(wav|mp3|m4a|aac|flac|ogg|oga|opus|wma|amr|aiff|aif|mp4|mov|
 const TABS = [['library', 'inbox', () => t('tab.library')], ['settings', 'settings', () => t('tab.settings')]];
 const FILTERS = ['all', 'active', 'done', 'failed'];
 const isActiveJob = (j) => ACTIVE_STATES.includes(j?.state);
+/** Jobs whose transcript is viewable: finished, or failed/cancelled after a retry kept the old result. */
+const hasTranscript = (j) => j.state === 'done' || (j.result && (j.state === 'failed' || j.state === 'cancelled'));
 
 function messageOf(e) {
   const msg = String(e?.message ?? e);
   const code = e?.code;
-  if (!code) return msg;
-  const hint = t(`error.hint.${code}`);
-  return hint === `error.hint.${code}` ? msg : `${msg} · ${hint}`;
+  const key = code ? `error.hint.${code}` : '';
+  const hint = key ? t(key) : '';
+  if (hint && hint !== key) {
+    // The localized hint is written to be self-sufficient; showing the raw server message
+    // next to it produced mixed-language toasts. Keep the raw text in the console instead.
+    console.warn('[stt]', code ?? '', msg);
+    return hint;
+  }
+  return msg;
 }
 
 /* ───────────────────── task list ───────────────────── */
 function ItemMark({ job }) {
-  if (isActiveJob(job)) return <Spinner size={12} />;
+  if (isActiveJob(job)) return <Icon name="refresh" size={14} strokeWidth={2} className="is-spin" />;
   if (job.state === 'done') return <Icon name="check" size={13} strokeWidth={2.4} />;
   if (job.state === 'failed') return <Icon name="alert" size={13} strokeWidth={2} />;
   return <Icon name="minus" size={13} strokeWidth={2} />;
@@ -33,8 +41,10 @@ export function JobItem({ job, selected, onSelect, onCancel, onRetry, onRemove }
   const active = isActiveJob(job);
   const first = job.result?.outputs?.[0];
   return (
-    <div role="button" tabIndex={0} aria-current={selected ? 'true' : undefined} className={cx('stt-item', selected && 'is-on', `is-${job.state}`)}
-      onClick={() => onSelect(job.id)} onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onSelect(job.id); } }}>
+    <div className={cx('stt-item', selected && 'is-on', `is-${job.state}`)}>
+      {/* The row stays inert; a transparent cover carries the button semantics so the real action
+          buttons (cancel / export / retry / delete) are never nested inside another control. */}
+      <HitOverlay label={job.input?.name || job.id} aria={selected ? { 'aria-current': 'true' } : undefined} onActivate={() => onSelect(job.id)} />
       <span className="stt-item-mark"><ItemMark job={job} /></span>
       <div className="stt-item-main">
         <div className="stt-item-title" title={job.input?.name || job.id}>{job.input?.name || job.id}</div>
@@ -79,9 +89,9 @@ export function Side({ jobs, counts, filter, setFilter, selectedId, onSelect, on
   return (
     <aside className="stt-side" aria-label={t('side.title')}>
       <div className="stt-side-head"><span className="stt-kicker">{t('side.title')}</span><span className="stt-side-count">{counts.all}</span></div>
-      <div className="stt-filters" role="tablist" aria-label={t('side.filter')}>
+      <div className="stt-filters" role="tablist" aria-label={t('side.filter')} onKeyDown={onTablistKeyDown}>
         {FILTERS.map((f) => (
-          <button key={f} type="button" role="tab" aria-selected={filter === f} className={cx('stt-filter', filter === f && 'is-on')} onClick={() => setFilter(f)}>
+          <button key={f} type="button" role="tab" aria-selected={filter === f} tabIndex={filter === f ? 0 : -1} className={cx('stt-filter', filter === f && 'is-on')} onClick={() => setFilter(f)}>
             {t(`filter.${f}`)}<small>{counts[f] ?? 0}</small>
           </button>
         ))}
@@ -109,10 +119,12 @@ export function App() {
   const [selectedId, setSelectedId] = useState(null);
   const [job, setJob] = useState(null);
   const [transcript, setTranscript] = useState(null);
+  const [transcriptError, setTranscriptError] = useState(false);
   const [env, setEnv] = useState(null);
   const [config, setConfig] = useState(null);
   const [providers, setProviders] = useState([]);
   const [draft, setDraft] = useState({ file: null, provider: '', language: '', speakers: undefined, diarization: true, formats: [], hotwords: '', useHotwords: false, agree: false, acked: false });
+  /** null, or `{ phase: 'upload' | 'submit', p }` — p is the 0..1 transfer fraction while uploading. */
   const [uploading, setUploading] = useState(null);
   const [busy, setBusy] = useState(false);
   const [dragging, setDragging] = useState(false);
@@ -121,8 +133,21 @@ export function App() {
   const [viewFailedResult, setViewFailedResult] = useState(false);
   const [refreshTick, setRefreshTick] = useState(0);
   const mainRef = useRef(null);
+  // Switching jobs resets the per-job view state in render (React's "adjust state during render"
+  // reset pattern): without this the previous job's transcript stays on screen until the new one
+  // loads — or forever when the new job has none. A mere refreshTick bump must not clear it.
+  const [prevSelectedId, setPrevSelectedId] = useState(selectedId);
+  if (prevSelectedId !== selectedId) {
+    setPrevSelectedId(selectedId);
+    setJob(null); setTranscript(null); setTranscriptError(false); setViewFailedResult(false);
+  }
   const toastTimer = useRef(null);
   const dragDepth = useRef(0);
+  /** Abort controller for the in-flight upload; lets the workbench cancel button stop the transfer. */
+  const uploadAbort = useRef(null);
+  /** Latest view coordinates, read after long awaits so completion never yanks the user's view. */
+  const viewRef = useRef({ tab, selectedId });
+  viewRef.current = { tab, selectedId };
 
   const notify = useCallback((text, kind = 'info') => {
     setToast({ text, kind });
@@ -135,7 +160,7 @@ export function App() {
   const loadLibrary = useCallback(async () => {
     const [e, c, p] = await Promise.all([api.env(), api.config(), api.providers()]);
     setEnv(e); setConfig(c); setProviders(p);
-    setDraft((d) => ({ ...d, provider: d.provider || c.defaultProvider || 'local', formats: d.formats?.length ? d.formats : (c.output?.formats?.length ? [...c.output.formats] : ['md']) }));
+    setDraft((d) => ({ ...d, provider: d.provider || c.defaultProvider || 'whisper', formats: d.formats?.length ? d.formats : (c.output?.formats?.length ? [...c.output.formats] : ['md']) }));
     return c;
   }, []);
   useEffect(() => {
@@ -144,18 +169,29 @@ export function App() {
     return () => { alive = false; };
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
+  /** Fetch one page of the library and store it; returns the list so pollers can inspect it. */
+  const loadJobs = useCallback(async () => {
+    const r = await api.jobs({ limit: 100 });
+    const list = r.jobs ?? [];
+    setJobs(list);
+    return list;
+  }, []);
+
   // task list poller: 1 s while something is running, 5 s when idle
   useEffect(() => {
-    let alive = true; let timer = null;
+    let alive = true; let timer = null; let misses = 0;
     const run = async () => {
       let delay = 5000;
       try {
-        const r = await api.jobs({ limit: 100 });
+        const list = await loadJobs();
         if (!alive) return;
-        const list = r.jobs ?? [];
-        setJobs(list);
         if (list.some(isActiveJob)) delay = 1000;
-      } catch { delay = 5000; }
+        misses = 0;
+      } catch {
+        misses += 1;
+        if (misses === 3) notify(t('library.refreshStale'), 'error'); // say it once per outage streak
+        delay = 5000;
+      }
       if (alive) timer = setTimeout(run, delay);
     };
     run();
@@ -164,19 +200,31 @@ export function App() {
 
   // selected job: poll until it settles, then load the transcript document
   useEffect(() => {
-    let alive = true; let timer = null;
+    let alive = true; let timer = null; let misses = 0;
     const id = selectedId;
-    if (!id) { setJob(null); setTranscript(null); setViewFailedResult(false); return undefined; }
+    if (!id) { setJob(null); setTranscript(null); setTranscriptError(false); setViewFailedResult(false); return undefined; }
     const run = async () => {
       let next = null;
-      try { const r = await api.job(id); next = r.job ?? null; }
-      catch (err) { if (!alive) return; if (err?.code === 'job/not-found') { setSelectedId(null); return; } }
+      try {
+        // env rides along so the header badge (本地引擎 未运行/启动中/就绪) tracks the live
+        // worker state while jobs run instead of freezing on the snapshot taken at page load.
+        const [r, e] = await Promise.all([api.job(id), api.env()]);
+        next = r.job ?? null; if (alive) setEnv(e); misses = 0;
+      }
+      catch (err) {
+        if (!alive) return;
+        if (err?.code === 'job/not-found') { setSelectedId(null); return; }
+        // Transient failure (host restarting, network hiccup): keep polling with backoff instead of freezing forever.
+        misses += 1;
+        timer = setTimeout(run, Math.min(1000 * 2 ** Math.min(misses, 4), 15000));
+        return;
+      }
       if (!alive) return;
       if (next) {
         setJob(next);
-        if (next.state === 'done' || (next.result && (next.state === 'failed' || next.state === 'cancelled'))) {
+        if (hasTranscript(next)) {
           // A failed re-split keeps the transcript from before the failure — load it so it can still be viewed.
-          try { const tr = await api.transcriptJson(id); if (alive) setTranscript(tr); } catch { /* shown as loading */ }
+          try { const tr = await api.transcriptJson(id); if (alive) { setTranscript(tr); setTranscriptError(false); } } catch { if (alive) setTranscriptError(true); }
         }
         if (isActiveJob(next)) timer = setTimeout(run, 1000);
       }
@@ -196,13 +244,17 @@ export function App() {
   }, [hasActiveJob]);
   const envState = useMemo(() => {
     if (!env) return null;
-    if (env.ffmpeg && env.ffmpeg.ok === false) return { kind: 'bad', text: t('env.ffmpegMissing') };
-    if (env.engine && /fail|error|crash/i.test(String(env.engine.state))) return { kind: 'bad', text: t('env.engineError') };
+    // ffmpeg decodes audio for every job (cloud included), so a missing ffmpeg always matters.
+    if (env.ffmpeg && env.ffmpeg.ok === false) return { kind: 'bad', to: 'general', text: t('env.ffmpegMissing') };
+    // The local worker is irrelevant while a cloud engine is selected — don't show its state at all.
+    const active = providers.find((p) => p.id === draft.provider);
+    if (active?.cloud) return null;
+    if (env.engine && /fail|error|crash/i.test(String(env.engine.state))) return { kind: 'bad', to: 'engines', text: t('env.engineError') };
     const state = String(env.engine?.state ?? 'stopped');
-    if (state === 'ready') return { kind: 'ok', text: t('env.ready') };
-    if (state === 'starting') return { kind: 'busy', text: t('env.starting') };
-    return { kind: 'neutral', text: t('env.idle') };
-  }, [env]);
+    if (state === 'ready') return { kind: 'ok', to: 'engines', text: t('env.ready') };
+    if (state === 'starting') return { kind: 'busy', to: 'engines', text: t('env.starting'), hint: t('settings.env.engine.idleHint') };
+    return { kind: 'neutral', to: 'engines', text: t('env.idle'), hint: t('settings.env.engine.idleHint') };
+  }, [env, providers, draft.provider]);
 
   const toTop = () => { const el = mainRef.current; if (!el) return; if (typeof el.scrollTo === 'function') el.scrollTo({ top: 0 }); else el.scrollTop = 0; };
   const select = (id) => { setSelectedId(id); toTop(); };
@@ -216,30 +268,43 @@ export function App() {
     setDraft((d) => ({ ...d, file }));
   }, [config, notify]);
 
+  const cancelUpload = useCallback(() => uploadAbort.current?.abort(), []);
+
   const start = async () => {
     const { file, provider } = draft;
     if (!file || !provider || uploading != null) return;
     const info = providers.find((p) => p.id === provider);
     if (CLOUD_PROVIDERS.includes(provider) && relayFor(info, config, env) === 'none') { notify(t('home.needRelay', { name: t(`engine.${provider}`) }), 'error'); return; }
     if (CLOUD_PROVIDERS.includes(provider) && !draft.acked && !draft.agree) { notify(t('home.needConsent'), 'error'); return; }
-    setUploading(0);
+    setUploading({ phase: 'upload', p: 0 });
+    const abort = new AbortController();
+    uploadAbort.current = abort;
+    // Only jump to the finished job when the user is still sitting on the workbench; if they went
+    // elsewhere during a long upload the job reaches them through the library poller instead.
+    const wasHome = !viewRef.current.selectedId && viewRef.current.tab === 'library';
     try {
-      const up = await api.upload(file, setUploading);
+      const up = await api.upload(file, (p) => setUploading({ phase: 'upload', p }), { signal: abort.signal });
       const options = { provider, language: draft.language || undefined, diarization: draft.diarization, formats: draft.formats, speakerCount: draft.speakers || undefined };
       if (provider === 'paraformer' && draft.useHotwords && draft.hotwords?.trim()) options.hotwords = draft.hotwords.trim();
       if (CLOUD_PROVIDERS.includes(provider)) { options.cloudConsent = true; if (!draft.acked) rememberCloudAck(provider); }
+      // Transfer done — the job can no longer be cancelled from here; stop advertising a cancel.
+      setUploading({ phase: 'submit', p: 1 });
       const r = await api.submit({ type: 'upload', uploadId: up.uploadId, name: file.name }, options);
       setDraft((d) => ({ ...d, file: null, agree: false, acked: cloudAcked(provider) }));
-      select(r.job.id);
+      if (wasHome) select(r.job.id);
       notify(t('home.queued'), 'ok');
-    } catch (err) { fail(err); } finally { setUploading(null); }
+    } catch (err) {
+      // Cancelling is the user's own action, not a failure to report.
+      if (err?.code !== 'upload/cancelled') fail(err);
+    } finally { uploadAbort.current = null; setUploading(null); }
   };
 
-  const cancel = async (id) => { try { await api.cancel(id); } catch (err) { fail(err); } };
+  const refreshJobs = useCallback(() => loadJobs().catch(() => { /* next poll recovers */ }), [loadJobs]);
+    const cancel = async (id) => { try { await api.cancel(id); refreshJobs(); } catch (err) { fail(err); } };
   const retry = async (id) => { try { const r = await api.retry(id); if (id === selectedId) { setJob(r.job); setRefreshTick((x) => x + 1); } } catch (err) { fail(err); } };
   const remove = async (id) => {
     setConfirmRemove(null);
-    try { await api.remove(id); if (id === selectedId) setSelectedId(null); } catch (err) { fail(err); }
+    try { await api.remove(id); if (id === selectedId) setSelectedId(null); refreshJobs(); } catch (err) { fail(err); }
   };
   const rename = async (speakerId, name) => {
     const names = { ...(job?.speakerNames ?? {}) };
@@ -248,7 +313,8 @@ export function App() {
   };
   const rediarize = async (params) => {
     setBusy(true);
-    try { const r = await api.rediarize(job.id, params); setJob(r.job ?? r); setRefreshTick((x) => x + 1); notify(t('job.rediarizeQueued'), 'ok'); }
+    // 202 fire-and-forget: do NOT overwrite `job` with the ack payload; the poller picks up the diarizing state.
+    try { await api.rediarize(job.id, params); setRefreshTick((x) => x + 1); notify(t('job.rediarizeQueued'), 'ok'); }
     catch (err) { fail(err); throw err; } finally { setBusy(false); }
   };
 
@@ -267,13 +333,19 @@ export function App() {
   let view;
   if (!job) {
     view = <Home jobs={jobs} config={config} providers={providers} env={env} draft={draft} setDraft={setDraft} uploading={uploading}
-      onPickFile={pickFile} onStart={start} onOpen={select} onCancel={cancel} onSettings={(section) => openSettings(section ?? 'engines')} />;
+      onPickFile={pickFile} onStart={start} onOpen={select} onCancel={cancel} onCancelUpload={cancelUpload} onSettings={(section) => openSettings(section ?? 'engines')} />;
   } else {
-    const showTranscript = Boolean(transcript) && (job.state === 'done' || ((job.state === 'failed' || job.state === 'cancelled') && viewFailedResult));
+    const showTranscript = Boolean(transcript) && hasTranscript(job) && (job.state === 'done' || viewFailedResult);
     if (showTranscript) {
       view = <Transcript key={job.id} job={job} transcript={transcript} diarDefault={config?.diarization} onCancelJob={cancel} onBack={goHome} onRename={rename} onRediarize={rediarize} onRetry={() => retry(job.id)} onRemove={() => setConfirmRemove(job)} notify={notify} busy={busy} />;
     } else if (job.state === 'done') {
-      view = <div className="stt-loading"><Spinner size={18} /><span>{t('job.loading')}</span></div>;
+      view = transcriptError ? (
+        <div className="stt-loading">
+          <Icon name="alert" size={16} strokeWidth={2} />
+          <span>{t('job.transcriptLoadFailed')}</span>
+          <Button icon="refresh" onClick={() => { setTranscriptError(false); setRefreshTick((x) => x + 1); }}>{t('job.transcriptReload')}</Button>
+        </div>
+      ) : <div className="stt-loading"><Spinner size={18} /><span>{t('job.loading')}</span></div>;
     } else if (job.state === 'failed' || job.state === 'cancelled') {
       view = <Failed job={job} onRetry={() => retry(job.id)} onRemove={() => setConfirmRemove(job)} onBack={goHome}
         resultAvailable={Boolean(job.result && transcript)} onOpenResult={() => setViewFailedResult(true)} />;
@@ -290,16 +362,17 @@ export function App() {
           <span className="stt-brand-mark"><Icon name="mic" size={15} strokeWidth={2} /></span>
           <span className="stt-brand-name">{t('app.title')}</span>
         </div>
-        <div className="stt-tabs" role="tablist" aria-label={t('app.tabs')}>
+        <div className="stt-tabs" role="tablist" aria-label={t('app.tabs')} onKeyDown={onTablistKeyDown}>
           {TABS.map(([id, icon, label]) => (
-            <button key={id} type="button" role="tab" aria-selected={tab === id} className={cx('stt-tab', tab === id && 'is-on')} onClick={() => setTab(id)}>
+            <button key={id} type="button" role="tab" aria-selected={tab === id} tabIndex={tab === id ? 0 : -1} className={cx('stt-tab', tab === id && 'is-on')} onClick={() => setTab(id)}>
               <Icon name={icon} size={15} /><span>{label()}</span>
             </button>
           ))}
         </div>
         <div className="stt-top-end">
-          {envState ? (
-            <button type="button" className="stt-env" onClick={() => openSettings('general')} title={envState.text}>
+          {/* Engine badge is a workbench concern; the settings panes carry their own status pills. */}
+          {envState && tab !== 'settings' ? (
+            <button type="button" className="stt-env" onClick={() => openSettings(envState.to ?? 'general')} title={envState.hint ?? envState.text}>
               <Pill kind={envState.kind} dot>{envState.text}</Pill>
             </button>
           ) : null}

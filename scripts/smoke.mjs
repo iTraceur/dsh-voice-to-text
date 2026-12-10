@@ -1,7 +1,8 @@
 // End-to-end smoke test of the local pipeline without DSH: node scripts/smoke.mjs <audio> [provider] [model]
 // Downloads the needed models into /tmp/dsh-voice-to-text-data and prints the transcript.
 import { mkdir } from 'node:fs/promises';
-import { resolve } from 'node:path';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { EngineClient } from '../src/host/engine.js';
 import { resolveConfig } from '../src/host/config.js';
 import { JobStore } from '../src/host/job-store.js';
@@ -12,8 +13,9 @@ import { createParaformerProvider, createWhisperProvider } from '../src/host/pro
 import { resolveFfmpeg } from '../src/host/ffmpeg.js';
 import { render } from '../src/shared/formats.js';
 
-const [audio, providerId = 'local', model = 'tiny'] = process.argv.slice(2);
-if (!audio) { console.error('usage: node scripts/smoke.mjs <audio> [local|paraformer] [whisper model]'); process.exit(2); }
+const scriptDir = dirname(fileURLToPath(import.meta.url)); // repo/scripts — CWD-independent
+const [audio, providerId = 'whisper', model = 'tiny'] = process.argv.slice(2);
+if (!audio) { console.error('usage: node scripts/smoke.mjs <audio> [whisper|paraformer] [whisper model]'); process.exit(2); }
 
 const dataRoot = process.env.STT_DATA_ROOT ?? '/tmp/dsh-voice-to-text-data';
 await mkdir(dataRoot, { recursive: true });
@@ -25,8 +27,8 @@ const config = resolveConfig({
 const store = new JobStore(resolve(dataRoot, 'jobs'));
 await store.init();
 const models = new ModelStore(dataRoot, { origins: ['https://hf-mirror.com', 'https://huggingface.co'], fetch, log, spawn: nodeSpawnFn });
-const engine = new EngineClient({ spawn: nodeSpawnFn, workerPath: resolve('src/worker/main.js'), cwd: dataRoot, log });
-const providers = new Map([['local', createWhisperProvider({ dataRoot })], ['paraformer', createParaformerProvider({ dataRoot })]]);
+const engine = new EngineClient({ spawn: nodeSpawnFn, workerPath: resolve(scriptDir, '../src/worker/main.js'), cwd: dataRoot, log });
+const providers = new Map([['whisper', createWhisperProvider({ dataRoot })], ['paraformer', createParaformerProvider({ dataRoot })]]);
 const pipeline = new Pipeline({
   dataRoot, store, models, engine, config, spawn: nodeSpawnFn, providers, resolveFfmpeg,
   secrets: { get: async () => undefined }, log,
@@ -43,3 +45,5 @@ if (record.result) {
   console.log('\n' + render('md', JSON.parse(await (await import('node:fs/promises')).readFile(resolve(store.dir(job.id), 'transcript.json'), 'utf8')), { timestamps: 'segment' }));
 }
 engine.stop();
+// A failed run must fail the script (non-zero exit): a silently green smoke test is worse than none.
+process.exitCode = record.state === 'done' && !record.error ? 0 : 1;

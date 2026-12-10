@@ -1,13 +1,15 @@
 // Debug helper: dump VAD spans and diarization turns for a WAV through the engine worker.
-import { resolve } from 'node:path';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { readFile } from 'node:fs/promises';
 import { EngineClient } from '../src/host/engine.js';
 import { nodeSpawnFn } from '../src/host/process.js';
 
+const scriptDir = dirname(fileURLToPath(import.meta.url)); // repo/scripts — CWD-independent
 const wav = resolve(process.argv[2] ?? '/tmp/dsh-voice-to-text-test/dialogue.wav');
 const threads = Number(process.argv[3] ?? 4);
 const root = '/tmp/dsh-voice-to-text-data/models/models';
-const engine = new EngineClient({ spawn: nodeSpawnFn, workerPath: resolve('src/worker/main.js'), cwd: '/tmp/dsh-voice-to-text-data', log: (m) => console.log('[engine]', m) });
+const engine = new EngineClient({ spawn: nodeSpawnFn, workerPath: resolve(scriptDir, '../src/worker/main.js'), cwd: '/tmp/dsh-voice-to-text-data', log: (m) => console.log('[engine]', m) });
 const t0 = Date.now();
 const vad = await engine.request('/vad', { model: `${root}/silero-vad/silero_vad.onnx`, wavPath: wav, numThreads: threads }, {});
 console.log('vad', Date.now() - t0, 'ms', vad.spans.map((s) => `${s.start.toFixed(2)}-${s.end.toFixed(2)}`).join(' '));

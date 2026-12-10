@@ -25,7 +25,7 @@ async function vad(o) {
 /** @param {{ dataRoot: string }} deps */
 export function createWhisperProvider(deps) {
   return {
-    id: 'local', label: 'Whisper', path: 'A', diarizes: false, cloud: false, input: 'local', vad,
+    id: 'whisper', label: 'Whisper', path: 'A', diarizes: false, cloud: false, input: 'local', vad,
     /** @param {RunOptions} o */
     async transcribe(o) {
       const model = o.job.request.model ?? o.config.whisperModel;
@@ -41,10 +41,10 @@ export function createWhisperProvider(deps) {
         wavPath: o.wavPath, language, pinLanguage: o.config.whisperPinLanguage !== false, numThreads: o.config.threads, units,
       }, {
         signal: o.signal,
-        onLine: (line) => { if (line.type === 'progress') void o.onProgress(line.index / Math.max(1, line.total), { unit: line.index, unitTotal: line.total }); },
+        onProgress: o.onProgress,
       });
       const segments = result.segments.map((/** @type {any} */ s, /** @type {number} */ i) => ({ ...s, unit: i }));
-      return { segments, provider: 'local', model: `whisper-${model}`, language: result.language || language || 'auto', path: 'A', unitSpeakers: units.map((u) => ({ start: u.start, end: u.end, speaker: u.speaker })) };
+      return { segments, provider: 'whisper', model: `whisper-${model}`, language: result.language || language || 'auto', path: 'A', unitSpeakers: units.map((u) => ({ start: u.start, end: u.end, speaker: u.speaker })) };
     },
   };
 }
@@ -57,7 +57,7 @@ export function createParaformerProvider(deps) {
     async transcribe(o) {
       const dirs = await ensureModels(o.models, [catalogEntry('paraformer', 'zh-2023-09-14'), catalogEntry('punctuation', 'ct-transformer-zh-en-2024-04-12')], { onPhase: o.onPhase, signal: o.signal });
       const dir = modelPath(dirs, 'paraformer', 'zh-2023-09-14');
-      const punctModel = modelPath(dirs, 'punctuation', 'ct-transformer-zh-en-2024-04-12', ...(await firstExisting(modelPath(dirs, 'punctuation', 'ct-transformer-zh-en-2024-04-12'), ['model.int8.onnx', 'model.onnx'])));
+      const punctModel = modelPath(dirs, 'punctuation', 'ct-transformer-zh-en-2024-04-12', await firstExisting(modelPath(dirs, 'punctuation', 'ct-transformer-zh-en-2024-04-12'), ['model.int8.onnx', 'model.onnx']));
       const hotwordsFile = await writeHotwords(deps.dataRoot, { ...(o.config.paraformer.hotwords ?? {}), ...(o.job.request.hotwords ?? {}) }, o.config.paraformer.hotwordsScore);
       if (!o.vadSpans?.length) o.vadSpans = (await vad(o)).spans;
       const chunks = buildChunks(o.vadSpans, o.turns, { maxSeconds: o.config.chunkMaxSeconds, mergeGapSeconds: 1 });
@@ -69,7 +69,7 @@ export function createParaformerProvider(deps) {
         ...(hotwordsFile ? { hotwords: { file: hotwordsFile, modelingUnit: 'cjkchar', bpeVocab: `${dir}/tokens.txt` } } : {}),
       }, {
         signal: o.signal,
-        onLine: (line) => { if (line.type === 'progress') void o.onProgress(line.index / Math.max(1, line.total), { unit: line.index, unitTotal: line.total }); },
+        onProgress: o.onProgress,
       });
       const segments = result.segments.map((/** @type {any} */ s) => ({ ...s }));
       return { segments, provider: 'paraformer', model: 'paraformer-zh-2023-09-14', language: 'zh', path: 'A2' };

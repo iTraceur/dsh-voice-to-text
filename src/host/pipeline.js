@@ -2,7 +2,7 @@
  * Job pipeline: probing → decoding → (diarization) → transcription → merging → exporting. Every
  * phase updates the job record through the store and notifies the change sink.
  */
-import { mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, open, readFile, rm, stat } from 'node:fs/promises';
 import { basename, dirname, extname, join } from 'node:path';
 import { alignSegmentsToTurns, dropEmpty, filterHallucinations, renumberSpeakers, smoothTimestamps } from '../shared/align.js';
 import { render } from '../shared/formats.js';
@@ -10,7 +10,7 @@ import { buildTranscript, refreshTranscript } from '../shared/transcript.js';
 import { decodeToWav, probeMedia } from './ffmpeg.js';
 import { SttError, toSttError } from './errors.js';
 import { chooseUploaders } from './uploaders.js';
-import { localDiarize } from './providers/local-common.js';
+import { localDiarize, writeAtomic } from './providers/local-common.js';
 
 /** Phase → [from, to] share of the whole job, in percent. */
 export const PHASE_RANGE = {
@@ -33,6 +33,21 @@ export function phasePercent(phase, ratio) {
 }
 
 export const DIARIZATION_LABEL = 'sherpa-onnx pyannote segmentation + embedding';
+
+/** Recovery update map for a failed speaker re-split: back to state=done (re-splits only run on
+ *  finished jobs, so the previous transcript stays intact) with the failure recorded in
+ *  lastDiarizeError. Guarded on state==='diarizing' so service.pump's last-resort catch stays
+ *  idempotent with pipeline.rediarize's own catch. */
+export function rediarizeRecovery(/** @type {any} */ err) {
+  return (/** @type {any} */ r) => (r.state === 'diarizing' ? {
+    ...r,
+    cancelRequested: false,
+    state: 'done',
+    progress: { phase: 'done', percent: 100 },
+    error: null,
+    lastDiarizeError: { code: err.code, message: err.message, ...(err.details ? { details: err.details } : {}) },
+  } : r);
+}
 
 export class Pipeline {
   /**
@@ -290,7 +305,9 @@ export class Pipeline {
         this.log(`job ${job.id}: relay ${relay.kind} failed, falling back (${failures[failures.length - 1]})`);
       }
     }
-    throw new SttError('upload/failed', 'no relay accepted the audio', { details: { relays: failures }, retryable: true });
+    // The loop rethrows on the final relay's failure, so the only way to get here is an empty
+    // relay list — a configuration bug, not a transient upload failure.
+    throw new SttError('upload/failed', 'no upload relay is configured');
   }
 
   /**
@@ -308,13 +325,13 @@ export class Pipeline {
     for (const format of formats) {
       const text = render(format, transcript, this.renderOptions(format));
       const target = await uniqueTarget(join(outDir, `${base}.${format}`));
-      await writeFile(target, text);
-      await writeFile(join(jobDir, `transcript.${format}`), text);
+      await writeAtomic(target, text);
+      await writeAtomic(join(jobDir, `transcript.${format}`), text);
       outputs.push({ format, path: target });
     }
-    await writeFile(join(jobDir, 'transcript.json'), JSON.stringify(transcript, null, 2));
+    await writeAtomic(join(jobDir, 'transcript.json'), JSON.stringify(transcript, null, 2));
     if (turns.length > 0 || vadSpans.length > 0) {
-      await writeFile(join(jobDir, 'alignment.json'), JSON.stringify({ path: output.path ?? 'A', turns, vadSpans, unitSpeakers: output.unitSpeakers ?? [] }));
+      await writeAtomic(join(jobDir, 'alignment.json'), JSON.stringify({ path: output.path ?? 'A', turns, vadSpans, unitSpeakers: output.unitSpeakers ?? [] }));
     }
     return {
       transcriptPath: join(jobDir, 'transcript.json'),
@@ -350,14 +367,17 @@ export class Pipeline {
   async rediarize(jobOrId, params, signal) {
     const job = typeof jobOrId === 'string' ? await this.store.get(jobOrId) : jobOrId;
     if (!job) throw new SttError('job/not-found', 'job not found');
-    const wavPath = this.store.file(job.id, 'audio-16k.wav');
-    if (!(await exists(wavPath))) throw new SttError('job/wav-missing', 'the decoded audio for this job was not kept; run the transcription again to change speakers');
-    const alignment = JSON.parse(await readFile(this.store.file(job.id, 'alignment.json'), 'utf8'));
-    const transcript = JSON.parse(await readFile(this.store.file(job.id, 'transcript.json'), 'utf8'));
-    const provider = this.providers.get(job.provider);
-    if (!provider) throw new SttError('provider/unknown', `no provider named "${job.provider}"`);
-    await this.phase(job.id, 'diarizing');
+    // Everything after this point runs inside the try, so a validation failure (missing wav,
+    // unreadable stored files, unknown provider — anything that can happen after the record
+    // was flipped to 'diarizing') routes through the recovery path instead of wedging the job.
     try {
+      const wavPath = this.store.file(job.id, 'audio-16k.wav');
+      if (!(await exists(wavPath))) throw new SttError('job/wav-missing', 'the decoded audio for this job was not kept; run the transcription again to change speakers');
+      const alignment = await parseStoredJson(this.store.file(job.id, 'alignment.json'), 'alignment.json');
+      const transcript = await parseStoredJson(this.store.file(job.id, 'transcript.json'), 'transcript.json');
+      const provider = this.providers.get(job.provider);
+      if (!provider) throw new SttError('provider/unknown', `no provider named "${job.provider}"`);
+      await this.phase(job.id, 'diarizing');
       const d = await localDiarize({
         job, wavPath, signal, config: this.config, engine: this.engine, models: this.models, secrets: this.secrets,
         onProgress: (ratio, extra) => this.progress(job.id, 'diarizing', ratio, extra), onPhase: (phase, extra) => this.phase(job.id, phase, extra),
@@ -383,6 +403,7 @@ export class Pipeline {
       // the global defaults and undoing the fix.
       const record = await this.store.update(job.id, (r) => ({
         ...r, state: 'done', progress: { phase: 'done', percent: 100 },
+        lastDiarizeError: null, // the stale banner from a previous failed re-split no longer applies
         diarization: {
           threshold: params.threshold ?? this.config.diarization.threshold,
           numSpeakers: params.numSpeakers ?? null,
@@ -393,18 +414,13 @@ export class Pipeline {
       this.onChange(record);
       return { record, transcript: next };
     } catch (/** @type {any} */ e) {
-      // A failed re-split must surface its real error on the job itself; leaving the job "running"
-      // made a later app restart mislabel it as job/interrupted and hide what actually went wrong.
+      // rediarize only ever runs on finished jobs, so the previous transcript is still intact:
+      // keep the job in state=done (the reader stays usable) and remember the re-split error for
+      // diagnostics. Flipping the job to failed/cancelled here threw away a perfectly good
+      // transcript over an optional refinement — and let an app restart mislabel it interrupted.
       const err = toSttError(e, 'internal');
-      const state = err.code === 'job/cancelled' ? 'cancelled' : 'failed';
       try {
-        const record = await this.store.update(job.id, (r) => ({
-          ...r,
-          cancelRequested: false,
-          state,
-          progress: { phase: state, percent: r.progress?.percent ?? 0 },
-          error: { code: err.code, message: err.message, ...(err.details ? { details: err.details } : {}) },
-        }));
+        const record = await this.store.update(job.id, rediarizeRecovery(err));
         this.onChange(record);
       } catch (persistError) {
         // A failing recovery write must never mask the real error — log it and rethrow `e`.
@@ -419,7 +435,7 @@ export class Pipeline {
   async renameSpeakers(jobOrId, names) {
     const job = typeof jobOrId === 'string' ? await this.store.get(jobOrId) : jobOrId;
     if (!job) throw new SttError('job/not-found', 'job not found');
-    const transcript = JSON.parse(await readFile(this.store.file(job.id, 'transcript.json'), 'utf8'));
+    const transcript = await parseStoredJson(this.store.file(job.id, 'transcript.json'), 'transcript.json');
     const speakers = transcript.speakers.map((/** @type {any} */ s) => {
       if (!(s.id in names)) return s;
       const name = names[s.id]?.trim();
@@ -436,11 +452,11 @@ export class Pipeline {
 
   /** @param {any} job @param {any} transcript */
   async persist(job, transcript) {
-    await writeFile(this.store.file(job.id, 'transcript.json'), JSON.stringify(transcript, null, 2));
+    await writeAtomic(this.store.file(job.id, 'transcript.json'), JSON.stringify(transcript, null, 2));
     for (const f of job.result?.outputs ?? []) {
       const text = render(f.format, transcript, this.renderOptions(f.format));
-      await writeFile(f.path, text).catch(() => {});
-      await writeFile(this.store.file(job.id, `transcript.${f.format}`), text);
+      await writeAtomic(f.path, text).catch(() => {});
+      await writeAtomic(this.store.file(job.id, `transcript.${f.format}`), text);
     }
   }
 }
@@ -469,29 +485,53 @@ export function diarizationParams(/** @type {any} */ job, /** @type {any} */ con
 function dThreshold(job, config) { return diarizationParams(job, config).threshold; }
 function dEmbedding(job, config) { return diarizationParams(job, config).embedding; }
 
-/** Speaker of the turn that overlaps `span` the most. @param {{start:number,end:number}} span @param {any[]} turns */
+/** Speaker of the turn that overlaps `span` the most, else the nearest turn's speaker in time.
+ *  A plain `spk_0` fallback used to inject a phantom speaker that no turn ever mentions.
+ *  @param {{start:number,end:number}} span @param {any[]} turns */
 export function speakerForSpan(span, turns) {
-  let best = 'spk_0';
+  let best;
   let bestOverlap = 0;
   for (const t of turns) {
     const o = Math.min(span.end, t.end) - Math.max(span.start, t.start);
     if (o > bestOverlap) { bestOverlap = o; best = t.speaker; }
   }
-  return best;
+  if (best !== undefined) return best;
+  const mid = (span.start + span.end) / 2;
+  let nearest;
+  let bestDist = Infinity;
+  for (const t of turns) {
+    const d = Math.abs((t.start + t.end) / 2 - mid);
+    if (d < bestDist) { bestDist = d; nearest = t.speaker; }
+  }
+  return nearest ?? 'spk_0'; // no turns at all: the single default speaker
 }
 
 async function exists(/** @type {string} */ p) {
   try { await stat(p); return true; } catch { return false; }
 }
 
-/** @param {string} target */
+/** Parse a stored JSON file, mapping missing or corrupt data to a proper error. @param {string} file @param {string} what @returns {Promise<any>} */
+export async function parseStoredJson(file, what) {
+  let raw;
+  try { raw = await readFile(file, 'utf8'); } catch { throw new SttError('internal/error', `${what} is missing for this job`); }
+  try { return JSON.parse(raw); } catch (/** @type {any} */ e) { throw new SttError('internal/error', `${what} is not valid JSON (${e?.message ?? e})`); }
+}
+
+/** Reserve a nonexistent path for an exported file via exclusive create (no TOCTOU race between
+ *  concurrent jobs writing the same name). @param {string} target */
 async function uniqueTarget(target) {
-  if (!(await exists(target))) return target;
   const ext = extname(target);
   const stem = target.slice(0, -ext.length);
-  for (let i = 2; i < 1000; i++) {
-    const candidate = `${stem}-${i}${ext}`;
-    if (!(await exists(candidate))) return candidate;
+  let candidate = target;
+  for (let i = 1; i < 1000; i++) {
+    try {
+      const fh = await open(candidate, 'wx'); // exclusive create decides the winner
+      await fh.close();
+      return candidate;
+    } catch (/** @type {any} */ e) {
+      if (e?.code !== 'EEXIST') throw e;
+      candidate = `${stem}-${i + 1}${ext}`;
+    }
   }
   return `${stem}-${Date.now()}${ext}`;
 }

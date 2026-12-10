@@ -336,6 +336,9 @@ body[data-ds-dark-theme] .stt-root {
 .stt-callout > :is(div, span) { flex: 1; min-width: 0; }
 .stt-callout.is-warn { border-color: color-mix(in srgb, var(--dh-warn) 35%, transparent); background: color-mix(in srgb, var(--dh-warn) 7%, var(--dh-card)); }
 .stt-callout.is-warn > svg { color: var(--dh-warn); }
+.stt-callout.is-error { border-color: color-mix(in srgb, var(--dh-bad) 35%, transparent); background: var(--dh-bad-soft); color: var(--dh-ink); }
+.stt-callout.is-error > svg { color: var(--dh-bad); }
+.stt-reader > .stt-callout { margin: 4px var(--dh-pad-x) 12px; }
 .stt-callout.is-info > svg { color: var(--dh-link); }
 
 .stt-sec-label {
@@ -548,6 +551,12 @@ body[data-ds-dark-theme] .stt-root {
   text-transform: uppercase;
   color: var(--dh-ink-3);
 }
+/* Transparent cover that carries row-level button/radio semantics (JobItem / LedgerRow /
+   ActiveStrip): the row itself stays inert, so real action buttons inside it are never nested
+   inside another interactive control. Positioned content paints above static siblings, so any
+   live control inside such a row needs position:relative;z-index:1 to stay clickable. */
+.stt-hit { position: absolute; inset: 0; z-index: 0; border-radius: inherit; cursor: pointer; }
+.stt-hit:focus-visible { z-index: 2; outline-offset: -2px; }
 .stt-item {
   position: relative;
   display: grid;
@@ -566,6 +575,9 @@ body[data-ds-dark-theme] .stt-root {
 .stt-item-mark { display: grid; place-items: center; height: 20px; color: var(--dh-ink-4); }
 .stt-item.is-done .stt-item-mark { color: var(--dh-ok); }
 .stt-item.is-failed .stt-item-mark { color: var(--dh-bad); }
+.stt-item.is-queued .stt-item-mark, .stt-item.is-probing .stt-item-mark, .stt-item.is-decoding .stt-item-mark,
+.stt-item.is-uploading .stt-item-mark, .stt-item.is-diarizing .stt-item-mark, .stt-item.is-transcribing .stt-item-mark,
+.stt-item.is-merging .stt-item-mark, .stt-item.is-exporting .stt-item-mark { color: var(--dh-ink-2); }
 .stt-item-main { min-width: 0; }
 .stt-item-title { overflow: hidden; font-size: 13.5px; font-weight: 500; line-height: 1.4; text-overflow: ellipsis; white-space: nowrap; }
 .stt-item-sub { display: flex; gap: 6px; margin-top: 2px; overflow: hidden; font-size: 12px; color: var(--dh-ink-3); white-space: nowrap; }
@@ -573,7 +585,7 @@ body[data-ds-dark-theme] .stt-root {
 .stt-item-sub > span + span::before { content: '·'; margin-right: 6px; color: var(--dh-ink-4); }
 .stt-item-meter { height: 2px; margin-top: 8px; border-radius: 2px; background: var(--dh-active); overflow: hidden; }
 .stt-item-meter i { display: block; height: 100%; border-radius: inherit; background: var(--dh-ink); transition: width 0.4s var(--dh-ease); }
-.stt-item-end { display: flex; flex-direction: column; align-items: flex-end; gap: 2px; }
+.stt-item-end { position: relative; z-index: 1; display: flex; flex-direction: column; align-items: flex-end; gap: 2px; }
 .stt-item-time { font: 12px var(--dh-mono); color: var(--dh-ink-3); font-variant-numeric: tabular-nums; }
 .stt-item-acts { display: flex; gap: 2px; opacity: 0; transform: translateX(4px); transition: opacity var(--dh-dur-fast) var(--dh-ease), transform var(--dh-dur-fast) var(--dh-ease); }
 .stt-item:hover .stt-item-acts, .stt-item:focus-within .stt-item-acts, .stt-item.is-on .stt-item-acts { opacity: 1; transform: none; }
@@ -628,6 +640,7 @@ body[data-ds-dark-theme] .stt-root {
 
 .stt-active { display: flex; flex-direction: column; gap: 8px; }
 .stt-active-card {
+  position: relative;
   display: grid;
   grid-template-columns: 40px minmax(0, 1fr) auto;
   gap: 14px;
@@ -642,6 +655,8 @@ body[data-ds-dark-theme] .stt-root {
   cursor: pointer;
   transition: border-color var(--dh-dur) var(--dh-ease), box-shadow var(--dh-dur) var(--dh-ease);
 }
+/* The cancel button is a live control sitting under the row cover — lift it above. */
+.stt-active-card .stt-icon-btn { position: relative; z-index: 1; }
 .stt-active-card:hover { border-color: var(--dh-line); box-shadow: var(--dh-shadow-pop); }
 .stt-active-glyph { display: grid; place-items: center; width: 40px; height: 40px; border-radius: 10px; background: var(--dh-hover); color: var(--dh-ink-2); }
 .stt-active-main { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
@@ -709,7 +724,8 @@ body[data-ds-dark-theme] .stt-root {
 /* Inputs and selects are 34px tall; center shorter controls (toggle, chips) on that line so
    every field in the row shares the same control height. The base .stt-field-control stacks
    vertically, so restore the row direction here. */
-.stt-opt-rows > .stt-field > .stt-field-control { flex-direction: row; align-items: center; min-height: 34px; }
+.stt-opt-rows > .stt-field > .stt-field-control,
+.stt-opt-rows .stt-opt-pair > .stt-field > .stt-field-control { flex-direction: row; align-items: center; min-height: 34px; }
 .stt-static { display: flex; align-items: center; height: 34px; padding: 0 2px; font-size: 13.5px; color: var(--dh-ink-3); }
 .stt-opt-toggles { display: flex; flex-wrap: wrap; gap: 8px 24px; }
 .stt-opt-toggle { display: flex; align-items: center; gap: 10px; font-size: 13px; color: var(--dh-ink); }
@@ -755,8 +771,10 @@ body[data-ds-dark-theme] .stt-root {
 .stt-step-line.is-active { font-weight: 600; color: var(--dh-ink); }
 .stt-step-line.is-active .stt-step-node { border-color: var(--dh-ink); box-shadow: 0 0 0 3px var(--dh-active); }
 .stt-step-line.is-active .stt-step-node::after { content: ''; width: 8px; height: 8px; border-radius: 50%; background: var(--dh-ink); animation: stt-pulse 1.2s var(--dh-ease) infinite; }
-/* The stage steps-line renders its own <Spinner> inside the active node; keep only one indicator. */
-.stt-step-line.is-active .stt-step-node:has(.stt-spinner)::after { content: none; }
+/* The stage steps-line renders its own spinning Icon (refresh + .is-spin) inside the active node; keep only one indicator. */
+.stt-icon.is-spin { animation: stt-spin 0.9s linear infinite; }
+.stt-step-line.is-active .stt-step-node:has(.is-spin)::after { content: none; }
+.stt-step-line.is-active .stt-step-node:has(.is-spin) { border-color: transparent; background: transparent; box-shadow: none; color: var(--dh-ink); }
 .stt-stage-detail { display: flex; align-items: center; gap: 10px; min-height: 6px; margin-top: -6px; font: 12px/1.5 var(--dh-mono); color: var(--dh-ink-3); }
 .stt-stage-detail .stt-meter { flex: 1; max-width: 220px; }
 .stt-stage-detail > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -949,7 +967,6 @@ body[data-ds-dark-theme] .stt-root {
 .stt-ledger-row + .stt-ledger-row::before { content: ''; position: absolute; top: 0; left: 37px; right: 9px; height: 1px; background: var(--dh-faint); }
 .stt-ledger-row:hover { background: var(--dh-hover); }
 .stt-ledger-row.is-on { background: color-mix(in srgb, var(--dh-ink) 5.5%, var(--dh-card)); }
-.stt-ledger-row:focus-visible { z-index: 1; outline-offset: -2px; }
 .stt-radio { position: relative; width: 16px; height: 16px; border: 1.5px solid var(--dh-ink-4); border-radius: 50%; transition: border-color var(--dh-dur-fast) var(--dh-ease), background var(--dh-dur-fast) var(--dh-ease); }
 .stt-ledger-row.is-on .stt-radio { border-color: var(--dh-ink); background: var(--dh-ink); }
 .stt-ledger-row.is-on .stt-radio::after { content: ''; position: absolute; inset: 0; width: 6px; height: 3.5px; margin: auto; border-left: 1.6px solid var(--dh-bg); border-bottom: 1.6px solid var(--dh-bg); transform: translateY(-1px) rotate(-45deg); }
@@ -957,7 +974,7 @@ body[data-ds-dark-theme] .stt-root {
 .stt-ledger-name { font-size: 13px; font-weight: 500; color: var(--dh-ink); }
 .stt-ledger-row.is-on .stt-ledger-name { font-weight: 600; }
 .stt-ledger-id { overflow: hidden; font: 11px/1.4 var(--dh-mono); color: var(--dh-ink-3); text-overflow: ellipsis; white-space: nowrap; }
-.stt-ledger-state { display: inline-flex; align-items: center; gap: 8px; }
+.stt-ledger-state { position: relative; z-index: 1; display: inline-flex; align-items: center; gap: 8px; }
 .stt-state { font-size: 12px; font-weight: 500; color: var(--dh-ink-3); }
 .stt-state.is-on { font-weight: 600; color: var(--dh-ink); }
 .stt-ghost-btn { display: inline-flex; align-items: center; gap: 5px; height: 28px; padding: 0 10px; border: 0; border-radius: 8px; background: transparent; font-size: 12.5px; font-weight: 500; color: var(--dh-ink-2); cursor: pointer; transition: background var(--dh-dur-fast) var(--dh-ease), color var(--dh-dur-fast) var(--dh-ease); }

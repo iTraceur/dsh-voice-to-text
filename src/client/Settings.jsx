@@ -6,7 +6,7 @@ import { t } from './i18n.js';
 import { CLOUD_PROVIDERS, OUTPUT_FORMATS, PROVIDER_MODEL_PRESETS, SECRET_SCOPES, providerModelListSupported } from '../shared/index.js';
 import { EMBEDDING_OPTIONS, MODEL_CATALOG, entrySize } from '../shared/models.js';
 import {
-  Button, Callout, Chips, DiarizationFields, Field, Icon, Kbd, Meter, ModelField, NumberInput, PathField, Pill, SectionLabel, SecretField, Select, Spinner, SwitchRow, Toggle, bytes, cx,
+  Button, Callout, Chips, DiarizationFields, Field, HitOverlay, Icon, Kbd, Meter, ModelField, NumberInput, PathField, Pill, SectionLabel, SecretField, Select, Spinner, SwitchRow, Toggle, bytes, cx, onTablistKeyDown,
 } from './components.jsx';
 import { languageOptions } from './Transcript.jsx';
 
@@ -146,8 +146,10 @@ function Ledger({ label, children }) {
 }
 function LedgerRow({ on, onSelect, name, id, state, children }) {
   return (
-    <div className={cx('stt-ledger-row', on && 'is-on')} role="radio" aria-checked={on ? 'true' : 'false'} tabIndex={0}
-      onClick={() => onSelect()} onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onSelect(); } }}>
+    <div className={cx('stt-ledger-row', on && 'is-on')}>
+      {/* The row stays inert; a transparent cover carries the radio semantics so embedded action
+          buttons (e.g. install) are never nested inside another control. */}
+      <HitOverlay role="radio" label={name} aria={{ 'aria-checked': on ? 'true' : 'false' }} onActivate={onSelect} />
       <span className="stt-radio" aria-hidden="true" />
       <div className="stt-ledger-main"><span className="stt-ledger-name">{name}</span>{id ? <span className="stt-ledger-id">{id}</span> : null}</div>
       <span className="stt-ledger-state">{on ? <b className="stt-state is-on">{t('settings.model.current')}</b> : null}{state}</span>
@@ -264,7 +266,7 @@ export function Settings({ section, onSection, onClose, env, config, providers =
 
   const current = SECTION_ICON[section] ? section : (SECTION_ALIASES[section] ?? 'general');
   const d = draft;
-  const sel = d.defaultProvider ?? 'local';
+  const sel = d.defaultProvider ?? 'whisper';
   const selProvider = providers.find((p) => p.id === sel);
   const selCloud = CLOUD_PROVIDERS.includes(sel);
   const selConfigured = selCloud ? Boolean(selProvider?.credentials?.configured) : true;
@@ -309,21 +311,27 @@ export function Settings({ section, onSection, onClose, env, config, providers =
       const r = await api.testProvider(id);
       setTests((x) => ({ ...x, [id]: { ok: true, text: t('settings.testOk', { detail: r?.detail ?? '' }) } }));
     } catch (e) { setTests((x) => ({ ...x, [id]: { ok: false, text: messageOf(e) } })); }
+    clearTimeout(timers.current[`test:${id}`]); // a rerun must not let the previous timer clear the fresh result
     timers.current[`test:${id}`] = setTimeout(() => setTests((x) => { const n = { ...x }; delete n[id]; return n; }), 12000);
   };
+  const liveFailed = useRef(new Set());
   const refreshModels = async (id, silent = false) => {
     setRefreshing((x) => ({ ...x, [id]: true }));
     try {
       const fields = Object.fromEntries(Object.entries(typed[id] ?? {}).filter(([, v]) => v && v.trim()));
       const r = await api.providerModels(id, Object.keys(fields).length ? fields : undefined);
       setLive((x) => ({ ...x, [id]: r }));
+      liveFailed.current.delete(id);
       if (!silent && !r.fetched) notify?.(t('settings.model.noneListed', { total: r.total ?? 0 }), 'info');
-    } catch (e) { if (!silent) notify?.(messageOf(e), 'error'); } finally { setRefreshing((x) => ({ ...x, [id]: false })); }
+      return true;
+    } catch (e) { liveFailed.current.add(id); if (!silent) notify?.(messageOf(e), 'error'); return false; } finally { setRefreshing((x) => ({ ...x, [id]: false })); }
   };
   // A vendor's current model list is fetched the first time its engine is selected and its key is configured.
+  // A failed auto-fetch is remembered so the effect does not hammer the provider on every render;
+  // re-selecting the engine or changing its availability retries once.
   const typedKey = Boolean(typed[sel]?.apiKey?.trim());
   const wantLive = current === 'engines' && selCloud && providerModelListSupported(sel) && (selConfigured || typedKey);
-  useEffect(() => { if (wantLive && !live[sel] && !refreshing[sel]) refreshModels(sel, true); }); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { if (wantLive && !live[sel] && !refreshing[sel] && !liveFailed.current.has(sel)) refreshModels(sel, true); }, [wantLive, sel]); // eslint-disable-line react-hooks/exhaustive-deps
   const modelAction = async (kind, id, action) => {
     try {
       if (action === 'download') await api.downloadModel(kind, id);
@@ -362,12 +370,8 @@ export function Settings({ section, onSection, onClose, env, config, providers =
   let headRight = null;
 
   if (current === 'general') {
-    headRight = (
-      <>
-        <Pill kind={env?.ffmpeg?.ok ? 'ok' : 'bad'} dot title={env?.ffmpeg?.path ?? env?.ffmpeg?.error}>{t(`settings.env.ffmpeg.${env?.ffmpeg?.ok ? 'ok' : 'missing'}`)}</Pill>
-        <Pill kind={engineState === 'error' ? 'bad' : engineState === 'ready' ? 'ok' : 'neutral'} dot>{t(`settings.env.engine.${engineState}`)}</Pill>
-      </>
-    );
+    // ffmpeg decodes audio for every job (cloud engines included), so its status is general infrastructure.
+    headRight = <Pill kind={env?.ffmpeg?.ok ? 'ok' : 'bad'} dot title={env?.ffmpeg?.path ?? env?.ffmpeg?.error}>{t(`settings.env.ffmpeg.${env?.ffmpeg?.ok ? 'ok' : 'missing'}`)}</Pill>;
     pane = (
       <>
         {!env?.ffmpeg?.ok ? <Callout kind="warn" icon="alert"><strong>{t('settings.env.ffmpeg.missing')}</strong><span>{t('settings.help.ffmpegMissing')}</span></Callout> : null}
@@ -417,7 +421,7 @@ export function Settings({ section, onSection, onClose, env, config, providers =
     let enginePane = null;
     /** Local model files that belong to the selected engine alone (cloud engines need none). */
     let engineModels = null;
-    if (sel === 'local') {
+    if (sel === 'whisper') {
       const byKey = new Map(models.filter((m) => m.kind === 'whisper').map((m) => [m.id, m]));
       const chosen = d.whisperModel ?? 'small';
       enginePane = (
@@ -491,9 +495,13 @@ export function Settings({ section, onSection, onClose, env, config, providers =
       );
     }
 
+    // One status pill per pane: cloud engines show credential state; the local engine shows its
+    // worker runtime state (the old static「本地运行」pill read contradictory next to「未运行」).
     headRight = (
       <>
-        <Pill kind={selConfigured ? 'ok' : 'neutral'} dot>{selCloud ? (selConfigured ? t('settings.credential.configured') : t('settings.credential.notConfigured')) : t('settings.engine.localReady')}</Pill>
+        {selCloud
+          ? <Pill kind={selConfigured ? 'ok' : 'neutral'} dot>{selConfigured ? t('settings.credential.configured') : t('settings.credential.notConfigured')}</Pill>
+          : <Pill kind={engineState === 'error' ? 'bad' : engineState === 'ready' ? 'ok' : 'neutral'} dot title={engineState === 'stopped' ? t('settings.env.engine.idleHint') : undefined}>{t(`settings.env.engine.${engineState}`)}</Pill>}
         {KEY_LINKS[sel] ? <ExtLink href={KEY_LINKS[sel]}>{t('settings.getKey', { name: t(`engine.${sel}`) })}</ExtLink> : null}
       </>
     );
@@ -535,8 +543,8 @@ export function Settings({ section, onSection, onClose, env, config, providers =
     // Only the selected engine's own group is shown; the group tabs above the pane switch between
     // them (a tab click also selects the first engine of that group, so the card is never empty).
     const eeTabs = (
-      <div className="stt-tabs" role="tablist" aria-label={t('st.engines')}>
-        <button type="button" role="tab" aria-selected={!selCloud} className={cx('stt-tab', !selCloud && 'is-on')} onClick={() => { if (selCloud) change('defaultProvider', 'local'); }}>{t('settings.engine.group.local')}</button>
+      <div className="stt-tabs" role="tablist" aria-label={t('st.engines')} onKeyDown={onTablistKeyDown}>
+        <button type="button" role="tab" aria-selected={!selCloud} className={cx('stt-tab', !selCloud && 'is-on')} onClick={() => { if (selCloud) change('defaultProvider', 'whisper'); }}>{t('settings.engine.group.local')}</button>
         <button type="button" role="tab" aria-selected={selCloud} className={cx('stt-tab', selCloud && 'is-on')} onClick={() => { if (!selCloud) change('defaultProvider', 'dashscope'); }}>{t('settings.engine.group.cloud')}</button>
       </div>
     );
@@ -550,7 +558,7 @@ export function Settings({ section, onSection, onClose, env, config, providers =
           </Block>
         ) : (
           <Block>
-            <div className="stt-pickers" role="radiogroup" aria-label={t('settings.engine.group.local')}>{['local', 'paraformer'].map(picker)}</div>
+            <div className="stt-pickers" role="radiogroup" aria-label={t('settings.engine.group.local')}>{['whisper', 'paraformer'].map(picker)}</div>
             {settingsCard}
             {modelsBlock}
           </Block>
@@ -607,7 +615,9 @@ export function Settings({ section, onSection, onClose, env, config, providers =
   } else if (current === 'storage') {
     const sc = d.storage ?? {};
     const ready = credConfigured('storage');
-    headRight = <Pill dot>{!sc.enabled ? t('settings.storage.off') : ready ? t('settings.credential.configured') : t('settings.credential.notConfigured')}</Pill>;
+    headRight = !sc.enabled
+      ? <Pill dot>{t('settings.storage.off')}</Pill>
+      : <Pill kind={ready ? 'ok' : 'bad'} dot>{ready ? t('settings.credential.configured') : t('settings.credential.notConfigured')}</Pill>;
     pane = (
       <>
         <Block title={t('settings.storage.route')} desc={t('settings.storage.route.desc')}>

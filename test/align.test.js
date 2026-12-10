@@ -17,6 +17,13 @@ test('buildUnits without turns yields one speaker and padded slices', () => {
   assert.ok(units.every((u) => u.speaker === 'spk_0'));
 });
 
+test('buildUnits keeps VAD speech that no turn covers, under the nearest speaker', () => {
+  const turns = [{ start: 5, end: 10, speaker: 'spk_1' }, { start: 12, end: 30, speaker: 'spk_2' }];
+  assert.equal(buildUnits(vad([1, 2]), turns)[0].speaker, 'spk_1'); // before every turn → next speaker
+  assert.equal(buildUnits(vad([10.4, 11.4]), turns)[0].speaker, 'spk_1'); // between turns → previous speaker
+  assert.equal(buildUnits(vad([40, 41]), turns)[0].speaker, 'spk_2'); // after every turn → previous speaker
+});
+
 test('buildUnits merges same-speaker pieces across short gaps and keeps speakers apart', () => {
   const turns = [{ start: 0, end: 5, speaker: 'spk_0' }, { start: 5, end: 10, speaker: 'spk_1' }];
   const units = buildUnits(vad([0, 1], [1.3, 2], [2.2, 4.5], [5.5, 8], [8.2, 9.5]), turns, { padSeconds: 0.5, mergeGapSeconds: 0.5, minSeconds: 0.3 });
@@ -72,6 +79,40 @@ test('sentencesFromWords splits on punctuation and keeps word timings', () => {
   assert.equal(out[0].end, 1.4);
   assert.equal(out[1].text, '我们出发。');
   assert.equal(out[1].words.length, 2);
+});
+
+test('sentencesFromWords tolerates a rewritten single-character word start', () => {
+  const words = [{ w: '三', s: 0, e: 0.3 }, { w: '个', s: 0.3, e: 0.5 }, { w: '人', s: 0.5, e: 0.8 }];
+  const out = sentencesFromWords(words, '3个人。', { maxSeconds: 15 });
+  assert.equal(out.length, 1);
+  assert.equal(out[0].text, '3个人。');
+  assert.equal(out[0].words.length, 3);
+});
+
+test('sentencesFromWords falls back to raw words when the punctuated text ends early', () => {
+  const words = [{ w: '今天', s: 0, e: 0.4 }, { w: '天气', s: 0.4, e: 0.9 }, { w: '很', s: 0.9, e: 1.1 }, { w: '好', s: 1.1, e: 1.4 }, { w: '我们', s: 1.6, e: 2.0 }, { w: '出发', s: 2.0, e: 2.5 }];
+  const out = sentencesFromWords(words, '今天天气很好。', { maxSeconds: 15 });
+  assert.equal(out.length, 1);
+  assert.equal(out[0].text, '今天天气很好我们出发');
+  assert.equal(out[0].words.length, 6);
+  assert.equal(out[0].end, 2.5);
+});
+
+test('sentencesFromWords falls back to raw words on a multi-character word-start rewrite', () => {
+  const words = [{ w: '你好', s: 0, e: 0.6 }, { w: '世界', s: 0.8, e: 1.4 }];
+  const out = sentencesFromWords(words, '尼好啊。', { maxSeconds: 15 });
+  assert.equal(out.length, 1);
+  assert.equal(out[0].text, '你好世界');
+  assert.equal(out[0].words.length, 2);
+  assert.equal(out[0].end, 1.4);
+});
+
+test('sentencesFromWords never drops words when the punctuated text is empty', () => {
+  const words = [{ w: '你好', s: 0, e: 0.6 }, { w: '世界', s: 0.8, e: 1.4 }];
+  const out = sentencesFromWords(words, '', { maxSeconds: 15 });
+  assert.equal(out.length, 1);
+  assert.equal(out[0].text, '你好世界');
+  assert.equal(out[0].words.length, 2);
 });
 
 test('charTimeMap gives every character a time, inheriting for punctuation', () => {

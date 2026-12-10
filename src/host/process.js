@@ -44,7 +44,19 @@ export function startProcess(spawn, argv, options = {}) {
     child.on('error', reject);
     child.on('exit', (/** @type {number|null} */ code, /** @type {string|null} */ signal) => resolve({ code, signal }));
   });
-  return { stdout: child.stdout ?? undefined, stderr: child.stderr ?? undefined, done, kill: () => child.kill('SIGKILL') };
+  // SIGTERM first so the worker can flush state and release native models; SIGKILL is only the
+  // fallback after a grace period (mirrors dshSpawnFn's graceMs).
+  return {
+    stdout: child.stdout ?? undefined,
+    stderr: child.stderr ?? undefined,
+    done,
+    kill: () => {
+      if (child.exitCode !== null || child.signalCode !== null) return;
+      child.kill('SIGTERM');
+      const hard = setTimeout(() => child.kill('SIGKILL'), 5000);
+      child.once('exit', () => clearTimeout(hard));
+    },
+  };
 }
 
 /**

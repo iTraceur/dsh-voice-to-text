@@ -95,13 +95,13 @@ const transcript = {
   diarization: { method: 'pyannote-seg-3-0', embedding: 'zh', threshold: 0.5, numSpeakers: 2 },
 };
 const running = { ...sample, id: 'b39aa0f9-8a7f-4a8a-9f8c-3d1a1a2b3c4d', state: 'transcribing', progress: { phase: 'transcribing', percent: 61, unit: 12, unitTotal: 20 }, result: null, input: { ...sample.input, name: 'weekly-sync.m4a', durationSeconds: 3725 } };
-const downloading = { ...sample, id: 'a39aa0f9-8a7f-4a8a-9f8c-3d1a1a2b3c4a', state: 'transcribing', provider: 'local', model: 'whisper-small-int8', progress: { phase: 'downloading', percent: 18, file: 'small-decoder.int8.onnx', downloadedBytes: 96400000, totalBytes: 262226114 } };
+const downloading = { ...sample, id: 'a39aa0f9-8a7f-4a8a-9f8c-3d1a1a2b3c4a', state: 'transcribing', provider: 'whisper', model: 'whisper-small-int8', progress: { phase: 'downloading', percent: 18, file: 'small-decoder.int8.onnx', downloadedBytes: 96400000, totalBytes: 262226114 } };
 const failed = { ...sample, id: 'c39aa0f9-8a7f-4a8a-9f8c-3d1a1a2b3c4e', state: 'failed', error: { code: 'provider/credentials-missing', message: '缺少 API Key', retryable: true }, result: null };
 const cancelled = { ...sample, id: 'd39aa0f9-8a7f-4a8a-9f8c-3d1a1a2b3c4f', state: 'cancelled', error: { code: 'job/cancelled', message: 'cancelled' }, result: null };
 const jobs = [running, downloading, sample, failed, cancelled];
 
 const providers = [
-  { id: 'local', label: 'Whisper (本地, sherpa-onnx)', cloud: false, input: 'local', credentials: { configured: true } },
+  { id: 'whisper', label: 'Whisper (本地, sherpa-onnx)', cloud: false, input: 'local', credentials: { configured: true } },
   { id: 'paraformer', label: 'Paraformer 中文 (本地, sherpa-onnx)', cloud: false, input: 'local', credentials: { configured: true } },
   { id: 'openai', label: 'OpenAI 兼容接口', cloud: true, input: 'direct', credentials: { scope: 'openai', configured: false, fields: [{ name: 'apiKey', label: 'API Key', secret: true, configured: false }] } },
   { id: 'dashscope', label: '阿里云 Paraformer', cloud: true, input: 'url', credentials: { scope: 'dashscope', configured: true, fields: [{ name: 'apiKey', label: 'API Key', secret: true, configured: true }] } },
@@ -111,7 +111,7 @@ const providers = [
 const env = { ffmpeg: { ok: true, path: '/opt/homebrew/bin/ffmpeg' }, engine: { state: 'ready' }, dataRoot: '/Users/demo/.dsh/data/dsh-voice-to-text', jobsDir: '/Users/demo/.dsh/data/dsh-voice-to-text/jobs', outputsDir: '/Users/demo/.dsh/data/dsh-voice-to-text/transcripts', threads: 8, activeJobs: 2, queuedJobs: 0 };
 const config = {
   dataRoot: env.dataRoot, threads: 8, defaultProvider: 'paraformer', defaultLanguage: '', whisperModel: 'small', whisperPinLanguage: true, uploadMaxBytes: 2147483648,
-  diarization: { enabled: true, threshold: 0.5, embeddingModel: 'auto', minSpeakers: 1, maxSpeakers: 10 },
+  diarization: { enabled: true, threshold: 0.5, embeddingModel: 'auto', maxSpeakers: 10 },
   units: { maxSeconds: 20, padSeconds: 0.2, minSeconds: 0.3, mergeGapSeconds: 0.5 }, chunkMaxSeconds: 30,
   output: { formats: ['md', 'srt'], dir: '', timestamps: 'segment', srtSpeakerPrefix: 'name: ' },
   jobs: { maxConcurrent: 1, maxDurationMinutes: 240, keepWav: 'auto', retentionDays: 30 },
@@ -138,12 +138,12 @@ check(shell.includes('语音转逐字稿'), 'zh copy rendered through fallback t
 clean(shell, 'shell');
 
 console.log('render: home');
-const home = renderToStaticMarkup(h(Home, { jobs, config, providers, env, draft, setDraft: noop, uploading: 0.42, onPickFile: noop, onStart: noop, onOpen: noop, onCancel: noop, onSettings: noop }));
+const home = renderToStaticMarkup(h(Home, { jobs, config, providers, env, draft, setDraft: noop, uploading: { phase: 'upload', p: 0.42 }, onPickFile: noop, onStart: noop, onOpen: noop, onCancel: noop, onSettings: noop }));
 check(home.includes('stt-masthead') && home.includes('SPEECH · TRANSCRIPT'), 'masthead with kicker');
 check(home.includes('stt-recent') && home.includes('dialogue.wav'), 'recent card links the latest transcript');
 check((home.match(/stt-engine\b/g) || []).length >= 8, 'six engine cards rendered');
 check(home.includes('未配置凭据') && home.includes('本地'), 'engine cards show ready state');
-check(home.includes('正在上传 42%'), 'upload progress text');
+check(home.includes('正在读取文件 42%'), 'upload progress text');
 check(home.includes('stt-active-card') && home.includes('weekly-sync.m4a'), 'active strip lists running jobs');
 check(home.includes('5 个任务'), 'dateline counts jobs');
 const cloudHome = renderToStaticMarkup(h(Home, { jobs, config, providers, env, draft: { ...draft, provider: 'openai' }, setDraft: noop, uploading: null, onPickFile: noop, onStart: noop, onOpen: noop, onCancel: noop, onSettings: noop }));
@@ -159,7 +159,7 @@ clean(emptyHome, 'empty home');
 
 console.log('render: progress and failure');
 const progress = renderToStaticMarkup(h(Progress, { job: running, onCancel: noop }));
-check(progress.includes('正在转写 · 61%') && progress.includes('stt-steps-line'), 'progress stage with step line');
+check(progress.includes('识别语音 · 61%') && progress.includes('stt-steps-line'), 'progress stage with step line');
 check((progress.match(/stt-step-line is-done/g) || []).length === 3 && progress.includes('stt-step-line is-active'), 'three steps done, one active');
 check(progress.includes('第 12 / 20 段'), 'segment counter');
 const progressDl = renderToStaticMarkup(h(Progress, { job: downloading, onCancel: noop }));
@@ -213,7 +213,7 @@ check(!/stt-st-tab is-(?:dirty|warn)/.test(nav), 'an untouched page with a local
 // a selected cloud engine without credentials, or an enabled relay without keys, is flagged in the navigation
 const unconfigured = renderToStaticMarkup(h(Settings, { section: 'general', onSection: noop, env, config: { ...config, defaultProvider: 'openai' }, providers, notify: noop, onSaved: noop }));
 check(/stt-st-tab is-warn/.test(unconfigured) && unconfigured.includes('未配置'), 'missing credentials are flagged on the engines section');
-const relayOff = renderToStaticMarkup(h(Settings, { section: 'general', onSection: noop, env, config: { ...config, defaultProvider: 'local' }, providers, notify: noop, onSaved: noop }));
+const relayOff = renderToStaticMarkup(h(Settings, { section: 'general', onSection: noop, env, config: { ...config, defaultProvider: 'whisper' }, providers, notify: noop, onSaved: noop }));
 check(!relayOff.includes('stt-st-tab is-warn') && !relayOff.includes('stt-st-tab is-ready'), 'a disabled relay and a local engine raise no flag');
 check(nav.includes('没有未保存的更改') && nav.includes('stt-st-foot-keys'), 'save bar shows the all-saved state and shortcuts');
 check(count(nav, 'stt-pathfield') === 1 && !nav.includes('浏览'), 'path fields without the host picker are plain inputs');
@@ -226,7 +226,7 @@ check(count(withPicker, 'stt-pathfield-btn') === 1 && withPicker.includes('浏�
 bindDirectoryPicker(null);
 
 // engines: picker tray, whisper ledger, per-engine settings and model file groups
-const engines = renderToStaticMarkup(h(Settings, { section: 'engines', onSection: noop, env, config: { ...config, defaultProvider: 'local' }, providers, notify: noop, onSaved: noop }));
+const engines = renderToStaticMarkup(h(Settings, { section: 'engines', onSection: noop, env, config: { ...config, defaultProvider: 'whisper' }, providers, notify: noop, onSaved: noop }));
 check(count(engines, /<button[^>]*class="stt-picker(?: is-on)?"/g) === 2 && engines.includes('role="radiogroup"'), 'local selection shows only the local engine tray');
 check(count(engines, 'stt-ledger-row') === 5 && engines.includes('当前选用') && engines.includes('small'), 'whisper model ledger lists five sizes with the chosen one');
 check(engines.includes('热词默认权重') === false, 'whisper selection hides paraformer-only settings');

@@ -50,7 +50,7 @@ const hostCtx = {
   webServer: { register({ kind, path, handler }) { routes.push({ kind, path, handler }); return () => {}; } },
   logger: console,
 };
-apply(hostCtx, { dataRoot, modelOrigins: ['https://hf-mirror.com', 'https://huggingface.co'], whisperModel, defaultProvider: 'local', output: { formats: ['md', 'srt', 'json', 'txt'] } });
+apply(hostCtx, { dataRoot, modelOrigins: ['https://hf-mirror.com', 'https://huggingface.co'], whisperModel, defaultProvider: 'whisper', output: { formats: ['md', 'srt', 'json', 'txt'] } });
 await new Promise((r) => setTimeout(r, 300));
 
 const PREFIX = API_PREFIX;
@@ -81,7 +81,16 @@ process.on('unhandledRejection', (reason) => errors.push(`node unhandled rejecti
 window.structuredClone = globalThis.structuredClone; // jsdom lacks it; every real browser has it
 window.fetch = async (input, init) => {
   const url = new URL(typeof input === 'string' ? input : input.url, `${base}/`).href;
-  try { return await fetch(url, init); } catch (error) { errors.push(`fetch ${url}: ${error?.stack ?? error}`); throw error; }
+  // The client runs in the jsdom realm, so AbortSignal.timeout() yields a jsdom signal; undici's
+  // fetch rejects cross-realm signals with a TypeError. Node's fetch cannot honor it anyway —
+  // drop it (aborted signals still surface as an AbortError, like a real browser would).
+  let safeInit = init;
+  if (init?.signal && !(init.signal instanceof AbortSignal)) {
+    const aborted = init.signal.aborted;
+    safeInit = { ...init, signal: undefined };
+    if (aborted) { const e = new Error('The operation was aborted.'); e.name = 'AbortError'; throw e; }
+  }
+  try { return await fetch(url, safeInit); } catch (error) { errors.push(`fetch ${url}: ${error?.stack ?? error}`); throw error; }
 };
 let loaded;
 window.__ModuleLoader__ = { load(definition) { loaded = definition; } };
@@ -193,14 +202,14 @@ console.log('job through the UI');
 const bytes = await readFile(audio);
 const upload = await fetch(`${base}/upload?name=${encodeURIComponent('dialogue.wav')}`, { method: 'PUT', headers: { 'content-type': 'application/octet-stream' }, body: bytes });
 const uploaded = await upload.json();
-const submitted = await (await fetch(`${base}/jobs`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ source: { type: 'upload', uploadId: uploaded.uploadId, name: uploaded.name }, options: { provider: 'local', diarization: true, formats: ['md', 'srt'] } }) })).json();
+const submitted = await (await fetch(`${base}/jobs`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ source: { type: 'upload', uploadId: uploaded.uploadId, name: uploaded.name }, options: { provider: 'whisper', diarization: true, formats: ['md', 'srt'] } }) })).json();
 check(typeof submitted.job?.id === 'string', `submitted: ${submitted.job?.id ?? JSON.stringify(submitted.error)}`);
 const rowFor = () => [...document.querySelectorAll('.stt-item')].find((el) => el.textContent.includes('dialogue.wav'));
 let stageSeen = false;
 for (let i = 0; i < 40 && !stageSeen; i += 1) {
   await sleep(400);
   const row = rowFor();
-  if (row && document.querySelector('.stt-stage') === null) { row.dispatchEvent(new window.MouseEvent('click', { bubbles: true })); await sleep(500); }
+  if (row && document.querySelector('.stt-stage') === null) { (row.querySelector('.stt-hit') ?? row).dispatchEvent(new window.MouseEvent('click', { bubbles: true })); await sleep(500); }
   stageSeen = document.querySelector('.stt-stage') !== null && !document.querySelector('.stt-reader');
 }
 check(stageSeen, 'progress stage rendered while the job runs');
@@ -216,7 +225,7 @@ check((document.querySelector('.stt-transcript')?.textContent ?? '').includes('�
 check(document.querySelectorAll('.stt-seg').length > 0 && document.querySelectorAll('.stt-legend-chip').length >= 1, `segments: ${document.querySelectorAll('.stt-seg').length}, legend chips: ${document.querySelectorAll('.stt-legend-chip').length}`);
 
 console.log('rename a speaker');
-document.querySelector('.stt-spk')?.dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
+(document.querySelector('.stt-spk'))?.dispatchEvent(new window.MouseEvent('click', { bubbles: true })); // .stt-spk is the button itself — no nested .stt-hit
 await sleep(200);
 const nameInput = document.querySelector('.stt-spk-input');
 check(nameInput !== null, 'rename input opens');

@@ -29,9 +29,13 @@ export async function readWav(file) {
     const sampleRate = fmt.readUInt32LE(4);
     const bits = fmt.readUInt16LE(14);
     if (bits !== 16 || (channels !== 1 && channels !== 2)) throw new Error(`unsupported WAV format: ${bits}-bit ${channels}ch`);
-    const frames = Math.floor(dataLength / (channels * 2));
-    const buf = Buffer.alloc(frames * channels * 2);
-    await fh.read(buf, 0, buf.length, dataStart);
+    // Clamp to the bytes actually on disk and verify the read: a truncated file must not decode as trailing zeros.
+    const available = Math.max(0, Math.min(dataStart + dataLength, (await fh.stat()).size) - dataStart);
+    const bytesToRead = Math.floor(available / (channels * 2)) * channels * 2;
+    const buf = Buffer.alloc(bytesToRead);
+    const { bytesRead } = await fh.read(buf, 0, bytesToRead, dataStart);
+    const frames = Math.floor(Math.min(bytesRead, bytesToRead) / (channels * 2));
+    if (frames <= 0) throw new Error('WAVE data chunk is empty');
     const samples = new Float32Array(frames);
     for (let i = 0; i < frames; i++) {
       let v = buf.readInt16LE(i * channels * 2);
@@ -53,14 +57,22 @@ export async function wavLayout(file) {
     if (head.toString('ascii', 0, 4) !== 'RIFF' || head.toString('ascii', 8, 12) !== 'WAVE') throw new Error('not a RIFF/WAVE file');
     let offset = 12;
     const size = (await fh.stat()).size;
+    let channels = 0;
     while (offset + 8 <= size) {
       const hdr = Buffer.alloc(8);
       await fh.read(hdr, 0, 8, offset);
       const id = hdr.toString('ascii', 0, 4);
       const chunkSize = hdr.readUInt32LE(4);
-      if (id === 'data') {
-        const channels = 1;
-        return { dataStart: offset + 8, dataLength: chunkSize, channels };
+      if (id === 'fmt ') {
+        const fmt = Buffer.alloc(Math.min(chunkSize, 16));
+        await fh.read(fmt, 0, fmt.length, offset + 8);
+        if (fmt.length >= 4) channels = fmt.readUInt16LE(2);
+      } else if (id === 'data') {
+        // No guessing: a data chunk without a valid preceding fmt chunk is not something we decode.
+        if (channels !== 1 && channels !== 2) throw new Error(`unsupported WAV channel layout: ${channels || 'unknown'}ch`);
+        // Clamp the declared chunk size to the file size so truncated files cannot yield reads past EOF.
+        const dataLength = Math.max(0, Math.min(offset + 8 + chunkSize, size) - (offset + 8));
+        return { dataStart: offset + 8, dataLength, channels };
       }
       offset += 8 + chunkSize + (chunkSize % 2);
     }
@@ -102,7 +114,10 @@ export async function readWavSlice(file, start, end, sampleRate = 16000) {
   const pcm = Buffer.alloc(length);
   if (length > 0) {
     const fh = await open(file, 'r');
-    try { await fh.read(pcm, 0, length, layout.dataStart + from); } finally { await fh.close(); }
+    try {
+      const { bytesRead } = await fh.read(pcm, 0, length, layout.dataStart + from);
+      if (bytesRead !== length) throw new Error(`truncated WAV: read ${bytesRead} of ${length} bytes`);
+    } finally { await fh.close(); }
   }
   return encodeWav(pcm, sampleRate);
 }

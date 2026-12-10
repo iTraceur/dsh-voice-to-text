@@ -8,13 +8,24 @@ import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import { catalogEntry, MODEL_ORIGINS } from '../shared/models.js';
+import { assertPinned, catalogEntry, MODEL_ORIGINS } from '../shared/models.js';
 import { SttError } from './errors.js';
 import { nodeSpawnFn, runProcess } from './process.js';
 
 /**
  * @typedef {{ file: string, fileIndex: number, fileCount: number, bytes: number, totalBytes: number, phase: 'probe'|'download'|'extract' }} Progress
  */
+
+/** Every on-disk name+size pair that counts as "this file is installed" (any source variant). @param {any} f */
+function fileVariants(f) {
+  return [
+    ...(f.archive ? Object.values(f.members).map((name) => ({ name, size: f.memberSizes?.[name] })) : []),
+    { name: f.name, size: f.size },
+    ...(f.ms?.size && f.ms.size !== f.size ? [{ name: f.name, size: f.ms.size }] : []),
+    ...(f.alt ? [{ name: f.alt.as, size: f.alt.size }] : []),
+    ...(f.msAlt ? [{ name: f.msAlt.as, size: f.msAlt.size }] : []),
+  ];
+}
 
 export class ModelStore {
   /**
@@ -49,7 +60,7 @@ export class ModelStore {
     const dir = join(this.root, entry.dir);
     const missing = [];
     for (const f of entry.files) {
-      const variants = [...(f.archive ? Object.values(f.members).map((name) => ({ name, size: f.memberSizes?.[name] })) : []), { name: f.name, size: f.size }, ...(f.ms?.size && f.ms.size !== f.size ? [{ name: f.name, size: f.ms.size }] : []), ...(f.alt ? [{ name: f.alt.as, size: f.alt.size }] : []), ...(f.msAlt ? [{ name: f.msAlt.as, size: f.msAlt.size }] : [])];
+      const variants = fileVariants(f);
       let ok = false;
       for (const v of variants) {
         try {
@@ -71,6 +82,7 @@ export class ModelStore {
     const current = await this.status(kind, id);
     if (current.installed) return current.dir;
     const entry = catalogEntry(kind, id);
+    assertPinned(entry);
     const dir = join(this.root, entry.dir);
     await mkdir(join(dir, '.download'), { recursive: true });
     const totalBytes = entry.files.reduce((s, f) => s + (f.size ?? 0), 0);
@@ -169,6 +181,9 @@ export class ModelStore {
     } finally {
       clearInterval(watchdog);
       signal?.removeEventListener('abort', onAbort);
+      // An aborted or failed stream leaves the partial file behind; on success it was already
+      // renamed away and this is a no-op.
+      await rm(tmp, { force: true }).catch(() => {});
     }
   }
 
@@ -186,6 +201,7 @@ export class ModelStore {
 
   /** @param {string} url @param {AbortSignal|undefined} signal @param {Record<string,string>} [headers] */
   async request(url, signal, headers = {}) {
+    if (!url.startsWith('https://')) throw new SttError('model/download-failed', `refusing non-https model source: ${url}`);
     try {
       return await this.fetch(url, { signal, headers, redirect: 'follow' });
     } catch (e) {
@@ -230,7 +246,8 @@ export class ModelStore {
   async probeOne(origin, f, outerSignal) {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), this.probeTimeoutMs);
-    outerSignal?.addEventListener('abort', () => ctrl.abort(), { once: true });
+    const onOuter = () => ctrl.abort();
+    outerSignal?.addEventListener('abort', onOuter, { once: true });
     try {
       const res = await this.fetch(this.fileUrl(origin, f), { signal: ctrl.signal, headers: { Range: 'bytes=0-0' } });
       await res.body?.cancel();
@@ -238,6 +255,7 @@ export class ModelStore {
       return origin;
     } finally {
       clearTimeout(timer);
+      outerSignal?.removeEventListener('abort', onOuter);
     }
   }
 

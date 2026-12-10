@@ -21,7 +21,13 @@ const byStart = (/** @type {Span} */ a, /** @type {Span} */ b) => a.start - b.st
 export function normalizeTurns(turns) {
   return turns
     .filter((t) => Number.isFinite(t.start) && Number.isFinite(t.end) && t.end - t.start > 0.005)
-    .map((t) => ({ start: Math.max(0, t.start), end: t.end, speaker: String(t.speaker ?? 'spk_0') }))
+    .map((t) => {
+      const start = Math.max(0, t.start);
+      // Re-check the span after clamping start up, so a turn that only "looked" valid off-timeline
+      // (negative end) cannot survive as end < start.
+      const end = Math.max(start + 0.005, t.end);
+      return { start, end, speaker: String(t.speaker ?? 'spk_0') };
+    })
     .sort(byStart);
 }
 
@@ -34,6 +40,9 @@ export function renumberSpeakers(items) {
   }
   return { order, map, renumber: (/** @type {string} */ s) => map.get(s) ?? s };
 }
+
+/** A neighbour turn must be at least this long (seconds) before the short-turn rule trusts its speaker. */
+const TRUSTED_NEIGHBOUR_SECONDS = 3;
 
 /**
  * Clean up raw diarization turns; adjacent same-speaker turns then merge.
@@ -70,7 +79,7 @@ export function smoothTurns(turns, options = {}) {
     const gap = (/** @type {Turn|undefined} */ n, /** @type {boolean} */ before) => (n ? (before ? t.start - n.end : n.start - t.end) : Infinity);
     const gp = contains(prev) ? -1 : gap(prev, true);
     const gn = contains(next) ? -1 : gap(next, false);
-    const trusted = (/** @type {Turn|undefined} */ n) => Boolean(n && n.end - n.start >= 3);
+    const trusted = (/** @type {Turn|undefined} */ n) => Boolean(n && n.end - n.start >= TRUSTED_NEIGHBOUR_SECONDS);
     const closer = gp <= gn ? prev : next;
     const other = gp <= gn ? next : prev;
     const from = trusted(closer) ? closer : trusted(other) ? other : /** @type {Turn} */ (closer);
@@ -117,7 +126,12 @@ export function buildUnits(vadSpans, turns, options = {}) {
       const end = Math.min(r.end, t.end);
       if (end - start > 0.01) { pieces.push({ start, end, speaker: t.speaker }); matched = true; }
     }
-    if (!matched && sortedTurns.length === 0) pieces.push({ start: r.start, end: r.end, speaker: 'spk_0' });
+    if (!matched) {
+      // VAD found speech no turn covers; hand it to the nearest turn's speaker so the audio is not dropped.
+      const prev = sortedTurns.findLast((t) => t.start <= r.start);
+      const next = sortedTurns.find((t) => t.end >= r.end);
+      pieces.push({ start: r.start, end: r.end, speaker: (prev ?? next)?.speaker ?? 'spk_0' });
+    }
   }
   pieces.sort(byStart);
 
@@ -352,15 +366,29 @@ export function sentencesFromWords(words, punctuated, options = {}) {
       if (SENTENCE_END.test(c)) flush();
       continue;
     }
-    // A character the model rewrote (digits, variants): tolerate it inside a word, drop it between words.
-    if (word && offset > 0) {
+    // A character the model rewrote (digits, variants): tolerate it inside a word; for a
+    // single-character word it still consumes that word so the alignment cannot derail.
+    if (word && (offset > 0 || word.w.length === 1)) {
       offset++;
       if (offset >= word.w.length) { current.push(word); k++; offset = 0; }
       text += c;
     }
   }
   flush();
-  return out.flatMap((sentence) => shortenSentence(sentence, maxSeconds));
+  if (k === words.length) return out.flatMap((sentence) => shortenSentence(sentence, maxSeconds));
+  // Alignment desynced (a multi-character word start was rewritten, or the model output was cut
+  // short): prefer losing punctuation over losing text — fall back to the raw words, chunked by
+  // `maxSeconds`, timed by the words themselves.
+  /** @type {Word[][]} */
+  const chunks = [];
+  let from = 0;
+  for (let i = 1; i <= words.length; i++) {
+    if (i === words.length || words[i].s - words[from].s > maxSeconds) {
+      chunks.push(words.slice(from, i));
+      from = i;
+    }
+  }
+  return chunks.map((ws) => ({ start: ws[0].s, end: ws[ws.length - 1].e, text: ws.map((w) => w.w).join(''), words: ws }));
 }
 
 /**
@@ -521,9 +549,10 @@ export function filterHallucinations(segments, options = {}) {
   return out;
 }
 
-/** Make segments monotonic: an overlap > 0.1 s is resolved at the midpoint. @param {Segment[]} segments */
+/** Make segments monotonic: sorted by start first, then an overlap > 0.1 s is resolved at the midpoint. @param {Segment[]} segments */
 export function smoothTimestamps(segments) {
-  const out = segments.map((s) => ({ ...s }));
+  // Callers merge per-unit outputs; sort so overlap resolution sees a chronological sequence.
+  const out = segments.map((s) => ({ ...s })).sort(byStart);
   for (let i = 1; i < out.length; i++) {
     const prev = out[i - 1];
     const cur = out[i];

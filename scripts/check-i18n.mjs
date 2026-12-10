@@ -23,23 +23,23 @@ for (const k of Object.keys(en)) if (!(k in zh)) problems.push(`zh missing key: 
 
 function placeholders(text) { return [...String(text).matchAll(/\{(\w+)\}/g)].map((m) => m[1]).sort().join(','); }
 
-// 2. literal keys used by the client
+// 2. literal keys used by the client (recursive; both quote styles)
 const dir = join(root, 'src/client');
-const files = readdirSync(dir).filter((f) => /\.jsx?$/.test(f) && f !== 'i18n.js');
+const files = (function walk(/** @type {string} */ d) {
+  return readdirSync(d, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? walk(join(d, e.name)) : /\.jsx?$/.test(e.name) && e.name !== 'i18n.js' ? [join(d, e.name)] : []));
+})(dir);
 const used = new Set();
+const bases = new Set(); // dynamic `t(\`prefix.${…}\`)` families
 for (const f of files) {
-  const src = readFileSync(join(dir, f), 'utf8');
+  const src = readFileSync(f, 'utf8');
   for (const m of src.matchAll(/\bt\(\s*'([^']+)'/g)) used.add(m[1]);
+  for (const m of src.matchAll(/\bt\(\s*"([^"]+)"/g)) used.add(m[1]);
   for (const m of src.matchAll(/\bt\(\s*`([^`$]+)`/g)) used.add(m[1]); // template literals without interpolation
+  for (const m of src.matchAll(/\bt\(\s*`([^`]*\$\{[^`]*)`/g)) bases.add(m[1].split('${')[0]);
 }
 for (const k of used) if (!(k in zh)) problems.push(`used but undefined: ${k}`);
 
 // 3. dynamic families: every `t(\`prefix.${…}\`)` must have at least one matching key
-const bases = new Set();
-for (const f of files) {
-  const src = readFileSync(join(dir, f), 'utf8');
-  for (const m of src.matchAll(/\bt\(\s*`([^`]*\$\{[^`]*)`/g)) bases.add(m[1].split('${')[0]);
-}
 for (const b of bases) {
   if (!Object.keys(zh).some((k) => k.startsWith(b))) problems.push(`no key matches dynamic prefix: ${b}`);
 }

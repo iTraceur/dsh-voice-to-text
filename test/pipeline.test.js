@@ -39,8 +39,11 @@ async function rediarizeFixture({ failUpdateAt } = {}) {
   await writeFile(join(jobDir, 'transcript.json'), JSON.stringify({ segments: [] }));
   /** @type {any} */
   let record = {
-    id: 'j1', provider: 'cloud-x', state: 'running', cancelRequested: true,
-    progress: { phase: 'running', percent: 50 }, request: { language: 'zh', diarization: true },
+    // Matches what service.rediarize guarantees before it calls pipeline.rediarize: only a done
+    // job may re-split (job/invalid-state otherwise), and it flips the record to 'diarizing'
+    // (state: 'diarizing', queued progress) in the same update that sets rediarizing: true.
+    id: 'j1', provider: 'cloud-x', state: 'diarizing', cancelRequested: true,
+    progress: { phase: 'queued', percent: 0 }, request: { language: 'zh', diarization: true },
   };
   let updateCalls = 0;
   const store = {
@@ -62,14 +65,33 @@ async function rediarizeFixture({ failUpdateAt } = {}) {
   return { pipeline, record: () => record, root };
 }
 
-test('rediarize failure restores the job state and rethrows the real error', async () => {
+test('rediarize failure keeps the job done with the transcript intact and rethrows', async () => {
   const { pipeline, record, root } = await rediarizeFixture();
   try {
     await assert.rejects(pipeline.rediarize('j1', {}), (/** @type {any} */ e) => e.code === 'model/not-found');
-    assert.equal(record().state, 'failed');
+    assert.equal(record().state, 'done');
     assert.equal(record().cancelRequested, false);
-    assert.equal(record().error.code, 'model/not-found');
-    assert.equal(record().progress.phase, 'failed');
+    assert.equal(record().error, null);
+    assert.equal(record().lastDiarizeError.code, 'model/not-found');
+    assert.equal(record().progress.phase, 'done');
+    assert.equal(record().progress.percent, 100);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('rediarize fails cleanly when alignment.json is missing (strict read)', async () => {
+  // Local diarisation persists alignment.json unconditionally, so a missing file means the
+  // job directory is inconsistent: the re-split must fail with a proper error and the
+  // recovery path must keep the finished job usable (M7: no silent fallback to path-B logic).
+  const { pipeline, record, root } = await rediarizeFixture();
+  try {
+    const fs = await import('node:fs/promises');
+    await fs.unlink(join(root, 'j1', 'alignment.json'));
+    await assert.rejects(pipeline.rediarize('j1', {}), (/** @type {any} */ e) => e.code === 'internal/error');
+    assert.equal(record().state, 'done');
+    assert.equal(record().lastDiarizeError.code, 'internal/error');
+    assert.equal(record().progress.phase, 'done');
   } finally {
     await rm(root, { recursive: true, force: true });
   }

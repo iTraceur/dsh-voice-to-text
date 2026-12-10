@@ -2,8 +2,9 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from './api.js';
 import { t } from './i18n.js';
-import { Button, Dialog, DiarizationFields, Icon, IconButton, Kbd, Menu, Select, Spinner, clock, copyText, cx, dateLong, speakerStyle } from './components.jsx';
+import { Callout, Button, Dialog, DiarizationFields, Icon, IconButton, Kbd, Menu, Select, Spinner, clock, copyText, cx, dateLong, speakerStyle } from './components.jsx';
 import { DEFAULT_DIARIZATION } from '../shared/models.js';
+import { LOCAL_PROVIDERS } from '../shared/constants.js';
 
 /** Whisper language codes with native names; '' = let the engine detect. */
 export const LANGUAGES = [
@@ -77,6 +78,27 @@ function SpeakerName({ name, onSubmit }) {
     </button>
   );
 }
+
+/** One speaker turn in the reading column. Memoized: playback only re-renders the turns whose
+ *  active sentence changed, not the whole transcript (which can be hundreds of sentences). */
+const TurnSection = React.memo(function TurnSection({ turn, activeSegId, speakerIndex, fallbackIndex, speakerName, onRename, seek }) {
+  return (
+    <section className="stt-turn" style={speakerStyle(speakerIndex.get(turn.speaker) ?? fallbackIndex)}>
+      <header className="stt-turn-who">
+        <SpeakerName name={speakerName(turn.speaker)} onSubmit={(n) => onRename?.(turn.speaker, n)} />
+        <span className="stt-turn-start">{clock(turn.items[0].seg.start)}</span>
+      </header>
+      <div className="stt-turn-body">
+        {turn.items.map(({ seg, i }) => (
+          <p key={seg.id ?? i} className="stt-seg" data-active={i === activeSegId ? 'true' : undefined} onClick={() => seek(Math.max(0, seg.start - 0.25))}>
+            <span className="stt-seg-time">{clock(seg.start)}</span>
+            <span className="stt-seg-text">{seg.text}</span>
+          </p>
+        ))}
+      </div>
+    </section>
+  );
+});
 
 /**
  * @param {{ job: any, transcript: any, onBack: () => void, onRename: (id: string, name: string|null) => Promise<void>|void,
@@ -171,10 +193,21 @@ export function Transcript({ job, transcript, onBack, onRename, onRediarize, onR
     else if (e.key === 'ArrowRight') { e.preventDefault(); jump(1); }
   };
 
+  // onRename arrives fresh from the parent each render; route it through a ref so the memoized
+  // TurnSection sees one stable identity and memoization actually pays off.
+  const renameRef = useRef(onRename); renameRef.current = onRename;
+  const rename = useCallback((id, name) => renameRef.current?.(id, name), []);
+
+  // timeupdate fires ~4×/s; quantize the clock position to 0.5 s and skip redundant state writes
+  // so long playback cannot drive hundreds of no-op re-renders.
   const onTime = () => {
     const a = audioRef.current; if (!a) return;
-    setTime(a.currentTime);
-    setActive(indexOfTime(segments, a.currentTime));
+    const q = Math.round(a.currentTime * 2) / 2;
+    setTime((prev) => (Math.round(prev * 2) / 2 === q ? prev : q));
+    setActive((prev) => {
+      const next = indexOfTime(segments, a.currentTime);
+      return next === prev ? prev : next;
+    });
   };
 
   const name = job.input?.name || job.id;
@@ -227,7 +260,9 @@ export function Transcript({ job, transcript, onBack, onRename, onRediarize, onR
           </div>
         </div>
         <div className="stt-reader-actions">
-          {multi && (
+          {/* Re-split is local-only by design: host rediarize re-aligns against the stored unit
+              alignment, which only local diarisation persists — cloud jobs get no button. */}
+          {multi && LOCAL_PROVIDERS.includes(job.provider) && (
             <Button icon="users" disabled={busy} onClick={() => setRd({ threshold: transcript?.diarization?.threshold ?? DEFAULT_DIARIZATION.threshold, embeddingModel: 'auto', shortTurnSeconds: diarDefault?.shortTurnSeconds ?? DEFAULT_DIARIZATION.shortTurnSeconds })}>
               {busy ? <Spinner /> : null}{t('job.rediarize')}
             </Button>
@@ -236,6 +271,9 @@ export function Transcript({ job, transcript, onBack, onRename, onRediarize, onR
           <Menu trigger={<IconButton icon="more" label={t('common.more')} />} items={moreItems} />
         </div>
       </header>
+      {job?.lastDiarizeError ? (
+        <Callout kind="error" icon="alert">{t('rediarize.failed')}: {job.lastDiarizeError.message}</Callout>
+      ) : null}
 
       <div className="stt-transport">
         <div className="stt-transport-side">
@@ -285,20 +323,9 @@ export function Transcript({ job, transcript, onBack, onRename, onRediarize, onR
       <div className={cx('stt-transcript', !multi && 'is-solo')} ref={scrollRef}>
         <article className="stt-turns">
           {turns.map((turn, ti) => (
-            <section key={`${turn.speaker}-${ti}`} className="stt-turn" style={speakerStyle(speakerIndex.get(turn.speaker) ?? ti)}>
-              <header className="stt-turn-who">
-                <SpeakerName name={speakerName(turn.speaker)} onSubmit={(n) => onRename?.(turn.speaker, n)} />
-                <span className="stt-turn-start">{clock(turn.items[0].seg.start)}</span>
-              </header>
-              <div className="stt-turn-body">
-                {turn.items.map(({ seg, i }) => (
-                  <p key={seg.id ?? i} className="stt-seg" data-active={i === active ? 'true' : undefined} onClick={() => seek(Math.max(0, seg.start - 0.25))}>
-                    <span className="stt-seg-time">{clock(seg.start)}</span>
-                    <span className="stt-seg-text">{seg.text}</span>
-                  </p>
-                ))}
-              </div>
-            </section>
+            <TurnSection key={`${turn.speaker}-${ti}`} turn={turn}
+              activeSegId={turn.items.some(({ i }) => i === active) ? active : -1}
+              speakerIndex={speakerIndex} fallbackIndex={ti} speakerName={speakerName} onRename={rename} seek={seek} />
           ))}
         </article>
       </div>

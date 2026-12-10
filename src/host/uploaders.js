@@ -8,8 +8,8 @@
  * Every uploader returns `{ url, cleanup(): Promise<void> }`.
  */
 import { createHash, createHmac } from 'node:crypto';
-import { createReadStream } from 'node:fs';
-import { readFile, stat } from 'node:fs/promises';
+import { createReadStream, openAsBlob } from 'node:fs';
+import { stat } from 'node:fs/promises';
 import { Transform } from 'node:stream';
 import { SttError } from './errors.js';
 import { dashscopeBase } from './providers/cloud.js';
@@ -146,7 +146,8 @@ export function createDashscopeOssUploader(apiKey, baseUrl, model, fetchImpl = f
       form.set('key', key);
       form.set('x-oss-object-acl', 'private');
       form.set('x-oss-forbid-overwrite', 'true');
-      form.set('file', new Blob([await readFile(file)], { type: 'application/octet-stream' }), fileName);
+      // File-backed Blob streams straight off disk; its known size lets undici set an exact content-length.
+      form.set('file', await openAsBlob(file, { type: 'application/octet-stream' }), fileName);
       const up = await fetchImpl(p.upload_host, { method: 'POST', body: form });
       if (!up.ok) throw new SttError('upload/failed', `DashScope OSS upload failed (${up.status}): ${(await up.text().catch(() => '')).slice(0, 300)}`, { retryable: up.status >= 500 });
       await up.body?.cancel();

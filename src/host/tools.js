@@ -5,6 +5,7 @@
 import { readFile, stat } from 'node:fs/promises';
 import { basename, isAbsolute, resolve } from 'node:path';
 import { PROVIDER_IDS, PROVIDER_LABELS } from '../shared/constants.js';
+import { extensionOf } from '../shared/format.js';
 import { SttError } from './errors.js';
 
 /** @typedef {import('@deepseek-ai/dsh-tools').ToolRunContext} ToolRunContext */
@@ -37,7 +38,7 @@ export function registerTools(ctx, service) {
     parameters: {
       input: { type: 'string', required: true, description: 'Local file path (absolute, or relative to the workspace) of an audio/video recording, or a public http(s) URL (URL inputs only work with cloud engines).' },
       provider: { type: 'string', enum: PROVIDER_IDS, description: `ASR engine. One of: ${PROVIDER_IDS.map((id) => `${id} = ${PROVIDER_LABELS[id]}`).join('; ')}. Defaults to the plugin's configured default (local Whisper).` },
-      model: { type: 'string', description: 'Engine model. For provider "local": tiny | base | small | medium | large-v3 (default small). For cloud engines: the vendor model id.' },
+      model: { type: 'string', description: 'Engine model. For provider "whisper": tiny | base | small | medium | large-v3 (default small). For cloud engines: the vendor model id.' },
       language: { type: 'string', description: 'Spoken language hint (BCP-47 such as zh, en, ja). Omit to auto-detect.' },
       speakerCount: { type: 'integer', description: 'Number of speakers when known (1–10); omit for automatic estimation.' },
       hotwords: { type: 'array', items: { type: 'string' }, description: 'Names and terms likely to be misrecognised (Chinese only; local Paraformer engine).' },
@@ -62,7 +63,8 @@ export function registerTools(ctx, service) {
       };
       for (const k of Object.keys(options)) if (options[/** @type {keyof typeof options} */ (k)] === undefined) delete options[/** @type {keyof typeof options} */ (k)];
       const job = await service.submit({ ...source, options });
-      const waitSeconds = Math.min(Math.max(1, Number(args.waitSeconds ?? 600)), 3600);
+      const rawWait = Number(args.waitSeconds ?? 600);
+      const waitSeconds = Math.min(Math.max(1, Number.isFinite(rawWait) ? rawWait : 600), 3600); // a bogus waitSeconds must not become NaN → instant timeout
       const final = args.wait === false ? job : await service.wait(job.id, waitSeconds * 1000, exec.signal);
       const summary = summarizeJob(final);
       if (final.state === 'done') {
@@ -88,14 +90,17 @@ export function registerTools(ctx, service) {
     output: jsonOutput,
     isConcurrencySafe: () => true,
     async execute(args, exec) {
-      const maxChars = Math.min(Math.max(200, Number(args.maxChars ?? 20000)), 200000);
+      const n = Number(args.maxChars ?? 20000);
+      const maxChars = Math.min(Math.max(200, Number.isFinite(n) ? n : 20000), 200000); // NaN input → default, not an empty slice
       const format = args.format ?? 'md';
       if (!args.jobId && !args.path) throw new SttError('job/not-found', 'give jobId or path');
       if (!args.jobId) {
         const file = toAbsolute(/** @type {string} */ (args.path));
-        const body = await readFile(file, 'utf8');
-        const wanted = file.endsWith('.json') ? 'json' : file.endsWith('.srt') ? 'srt' : file.endsWith('.txt') ? 'txt' : 'md';
+        // Strict extension whitelist, checked before reading: anything else is refused (no arbitrary file reads).
+        const wanted = { '.md': 'md', '.txt': 'txt', '.srt': 'srt', '.json': 'json' }[extensionOf(file)] ?? null;
+        if (!wanted) throw new SttError('upload/invalid-file', `not a transcript file (expected .md/.txt/.srt/.json): ${basename(file)}`);
         if (wanted !== format) throw new SttError('upload/invalid-file', `file is ${wanted}; ask for that format`);
+        const body = await readFile(file, 'utf8');
         return { jobId: null, state: 'done', format, path: file, total: body.length, truncated: body.length > maxChars, text: body.slice(0, maxChars) };
       }
       const job = await service.get(args.jobId);

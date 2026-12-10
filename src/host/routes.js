@@ -6,9 +6,10 @@ import { createWriteStream } from 'node:fs';
 import { mkdir, rm, stat } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { API_PREFIX, SECRET_SCOPES } from '../shared/constants.js';
+import { API_PREFIX, OUTPUT_FORMATS, SECRET_SCOPES } from '../shared/constants.js';
 import { extensionOf } from '../shared/format.js';
 import { MODEL_CATALOG } from '../shared/models.js';
+import { CONFIG_KEYS, resolveConfig } from './config.js';
 import { SttError } from './errors.js';
 import { playableType, queryOf, readBody, readJson, sendError, sendJson, serveFile } from './http.js';
 
@@ -93,8 +94,13 @@ export function registerRoutes(ctx, service) {
     if (parts[0] === 'config' && method === 'GET') { sendJson(res, 200, { config: service.publicConfig() }); return; }
     if (parts[0] === 'config' && method === 'PUT') { sendJson(res, 200, await updateConfig(ctx, await readJson(req))); return; }
     if (parts[0] === 'credentials' && method === 'GET') { sendJson(res, 200, { credentials: await describeCredentials(service) }); return; }
-    if (parts[0] === 'credentials' && parts[1] && method === 'PUT') { await service.secrets.update(parts[1], await readJson(req)); sendJson(res, 200, { ok: true }); return; }
-    if (parts[0] === 'credentials' && parts[1] && method === 'DELETE') { await service.secrets.clear(parts[1]); sendJson(res, 200, { ok: true }); return; }
+    if (parts[0] === 'credentials' && parts[1] && (method === 'PUT' || method === 'DELETE')) {
+      if (!Object.hasOwn(SECRET_SCOPES, parts[1])) throw new SttError('upload/invalid-file', `unknown credential scope: ${parts[1]}`);
+      if (method === 'PUT') await service.secrets.update(parts[1], await readJson(req));
+      else await service.secrets.clear(parts[1]);
+      sendJson(res, 200, { ok: true });
+      return;
+    }
 
     if (parts[0] === 'jobs') {
       if (!parts[1] && method === 'POST') {
@@ -112,11 +118,11 @@ export function registerRoutes(ctx, service) {
       if (parts[2] === 'cancel' && method === 'POST') { sendJson(res, 200, { job: await withAudioUrl(await service.cancel(parts[1])) }); return; }
       if (parts[2] === 'retry' && method === 'POST') { sendJson(res, 202, { job: await service.retry(parts[1], await readJson(req)) }); return; }
       if (parts[2] === 'speakers' && method === 'PATCH') { { const r = await service.renameSpeakers(parts[1], await readJson(req)); sendJson(res, 200, { job: await withAudioUrl(r.record), transcript: r.transcript }); } return; }
-      if (parts[2] === 'rediarize' && method === 'POST') { { const r = await service.rediarize(parts[1], await readJson(req)); sendJson(res, 200, { job: await withAudioUrl(r.record), transcript: r.transcript }); } return; }
+      if (parts[2] === 'rediarize' && method === 'POST') { sendJson(res, 202, await service.rediarize(parts[1], await readJson(req))); return; }
       if (parts[2] === 'transcript.json' && method === 'GET') { sendJson(res, 200, { transcript: await service.transcriptJson(parts[1]) }); return; }
       if (parts[2] === 'transcript' && method === 'GET') {
         const format = String(q.format ?? 'md');
-        if (!['md', 'srt', 'json', 'txt'].includes(format)) throw new SttError('upload/invalid-file', `unknown format ${format}`);
+        if (!OUTPUT_FORMATS.includes(format)) throw new SttError('upload/invalid-file', `unknown format ${format}`);
         const text = await service.readTranscript(parts[1], format);
         if (q.maxChars) { const n = Number(q.maxChars); sendJson(res, 200, { text: text.slice(0, n), truncated: text.length > n, total: text.length }); }
         else sendJson(res, 200, { text, truncated: false, total: text.length });
@@ -124,7 +130,7 @@ export function registerRoutes(ctx, service) {
       }
       if (parts[2] === 'download' && method === 'GET') {
         const format = String(q.format ?? 'md');
-        if (!['md', 'srt', 'json', 'txt'].includes(format)) throw new SttError('upload/invalid-file', `unknown format ${format}`);
+        if (!OUTPUT_FORMATS.includes(format)) throw new SttError('upload/invalid-file', `unknown format ${format}`);
         const job = await service.get(parts[1]);
         if (!job.result) throw new SttError('job/not-found', 'the job has no transcript yet');
         await serveFile(req, res, join(service.store.dir(parts[1]), `transcript.${format}`), { contentType: 'text/plain; charset=utf-8', download: `${job.input.name}.${format}` });
@@ -160,12 +166,18 @@ function pipeToFile(req, target, maxBytes) {
 /** Persist config changes through the DSH config editor (a normal field change restarts the plugin). @param {any} ctx @param {any} patch */
 async function updateConfig(ctx, patch) {
   if (!patch || typeof patch !== 'object' || Array.isArray(patch)) throw new SttError('upload/invalid-file', 'config body must be an object');
+  for (const key of Object.keys(patch)) if (!CONFIG_KEYS.has(key)) throw new SttError('upload/invalid-file', `unknown config key: ${key}`);
   for (const key of ['dataRoot']) if (key in patch && typeof patch[key] !== 'string') throw new SttError('upload/invalid-file', `${key} must be a string`);
   const editor = ctx.get('configEditor');
   if (!editor) throw new SttError('internal', 'configEditor service unavailable');
   const entry = ctx.fiber?.entry ?? editor.entries?.().find((/** @type {any} */ r) => r.options?.id === 'stt-transcriber');
   if (!entry) throw new SttError('internal', 'plugin config entry not found');
-  const next = await editor.edit(entry, (/** @type {any} */ current, /** @type {any} */ inherited) => mergeConfig(current ?? {}, inherited ?? {}, patch));
+  const next = await editor.edit(entry, (/** @type {any} */ current, /** @type {any} */ inherited) => {
+    const merged = mergeConfig(current ?? {}, inherited ?? {}, patch);
+    // Reject a patch the schema would not accept, so a restart cannot fail on stored junk.
+    try { resolveConfig(merged); } catch (/** @type {any} */ e) { throw new SttError('upload/invalid-file', `config rejected by schema: ${e?.message ?? e}`); }
+    return merged;
+  });
   return { ok: true, config: next, restarting: true };
 }
 

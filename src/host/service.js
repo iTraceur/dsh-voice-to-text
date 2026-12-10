@@ -4,21 +4,24 @@
  */
 import { randomUUID } from 'node:crypto';
 import { copyFile, mkdir, readdir, readFile, rm, stat } from 'node:fs/promises';
-import { basename, extname, join, resolve } from 'node:path';
-import { ACTIVE_STATES, CLOUD_PROVIDERS, PROVIDER_IDS, PROVIDER_LABELS, PROVIDER_SECRET_SCOPE, SECRET_SCOPES, TERMINAL_STATES } from '../shared/constants.js';
+import { basename, extname, join, resolve, sep } from 'node:path';
+import { ACTIVE_STATES, CLOUD_PROVIDERS, OUTPUT_FORMATS, PROVIDER_IDS, PROVIDER_LABELS, PROVIDER_SECRET_SCOPE, SECRET_SCOPES, TERMINAL_STATES } from '../shared/constants.js';
 import { extensionOf, sanitizeFileName } from '../shared/format.js';
 import { render } from '../shared/formats.js';
-import { MODEL_CATALOG, entrySize } from '../shared/models.js';
-import { SttError } from './errors.js';
+import { MODEL_CATALOG, catalogEntry, entrySize } from '../shared/models.js';
+import { SttError, toSttError } from './errors.js';
 import { remuxFaststart, resolveFfmpeg } from './ffmpeg.js';
 import { playableType } from './http.js';
 import { createSecrets } from './secrets.js';
 import { listProviderModels } from './provider-models.js';
+import { LOCAL_PROVIDERS } from '../shared/constants.js';
+import { parseStoredJson, rediarizeRecovery } from './pipeline.js';
 import { chooseUploaders } from './uploaders.js';
 
 const sleep = (/** @type {number} */ ms, /** @type {AbortSignal} */ signal) => new Promise((res, rej) => {
-  const t = setTimeout(res, ms);
-  signal.addEventListener('abort', () => { clearTimeout(t); rej(signal.reason ?? new Error('aborted')); }, { once: true });
+  const onAbort = () => { clearTimeout(t); rej(signal.reason ?? new Error('aborted')); };
+  const t = setTimeout(() => { signal.removeEventListener('abort', onAbort); res(); }, ms);
+  signal.addEventListener('abort', onAbort, { once: true });
 });
 
 export class SttService {
@@ -42,6 +45,7 @@ export class SttService {
     this.onChange = deps.onChange ?? (() => {});
     /** @type {string[]} */
     this.waiting = [];
+    /** @type {{ id: string, params: any, controller: AbortController }[]} */ this.pendingRedi = [];
     /** @type {Map<string, AbortController>} */
     this.active = new Map();
     /** @type {Record<string, any>} model downloads in flight, by `${kind}/${id}` */
@@ -54,33 +58,39 @@ export class SttService {
 
   /**
    * Create a job and queue it.
-   * @param {{ source: { type: 'upload'|'path'|'url', uploadId?: string, path?: string, url?: string, name?: string }, options?: any }} input
+   * @param {{ type: 'upload'|'path'|'url', uploadId?: string, path?: string, url?: string, name?: string, options?: any }} input
+   *   a flat source plus optional `options`; the HTTP route flattens `{ source, options }` before calling.
    * @returns {Promise<any>} the created record
    */
   async submit(input) {
     const options = { ...(input.options ?? {}) };
-    const provider = options.provider ?? this.config.defaultProvider;
-    if (!this.providers.has(provider)) throw new SttError('provider/unknown', `unknown provider "${provider}" (expected one of ${PROVIDER_IDS.join(', ')})`);
-    if (options.formats !== undefined && (!Array.isArray(options.formats) || options.formats.some((/** @type {any} */ f) => !['md', 'srt', 'json', 'txt'].includes(f)))) {
-      throw new SttError('upload/invalid-file', 'formats must be a subset of md, srt, json, txt');
+    try {
+      const provider = options.provider ?? this.config.defaultProvider;
+      if (!this.providers.has(provider)) throw new SttError('provider/unknown', `unknown provider "${provider}" (expected one of ${PROVIDER_IDS.join(', ')})`);
+      if (options.formats !== undefined && (!Array.isArray(options.formats) || options.formats.some((/** @type {any} */ f) => !OUTPUT_FORMATS.includes(f)))) {
+        throw new SttError('upload/invalid-file', 'formats must be a subset of md, srt, json, txt');
+      }
+      if (options.outputDir) options.outputDir = resolve(options.outputDir);
+      // Refused before anything is decoded or uploaded: a cloud engine needs the user's explicit confirmation.
+      if (this.providers.get(provider)?.cloud && options.cloudConsent !== true) {
+        throw new SttError('provider/consent-required', 'cloud engines need an explicit confirmation that the audio may be uploaded (cloudConsent)');
+      }
+      const id = randomUUID();
+      const source = await this.resolveSource(input, options, id);
+      const record = await this.store.create({
+        id, state: 'queued', provider, model: options.model ?? null, language: options.language ?? null,
+        request: options, input: source, progress: { phase: 'queued', percent: 0 },
+        error: null, result: null, cancelRequested: false, timings: {}, speakerNames: {},
+      });
+      this.log(`job ${record.id} queued (${provider}, ${record.input.source})`);
+      this.onChange(record);
+      this.enqueue(record.id);
+      return record;
+    } catch (/** @type {any} */ e) {
+      // A refused submission must not strand the uploaded temporary file.
+      await this.removeUpload(input).catch(() => {});
+      throw e;
     }
-    if (options.outputDir) options.outputDir = resolve(options.outputDir);
-    // Refused before anything is decoded or uploaded: a cloud engine needs the user's explicit confirmation.
-    if (this.providers.get(provider)?.cloud && options.cloudConsent !== true) {
-      await this.removeUpload(input);
-      throw new SttError('provider/consent-required', 'cloud engines need an explicit confirmation that the audio may be uploaded (cloudConsent)');
-    }
-    const id = randomUUID();
-    const source = await this.resolveSource(input, options, id);
-    const record = await this.store.create({
-      id, state: 'queued', provider, model: options.model ?? null, language: options.language ?? null,
-      request: options, input: source, progress: { phase: 'queued', percent: 0 },
-      error: null, result: null, cancelRequested: false, timings: {}, speakerNames: {},
-    });
-    this.log(`job ${record.id} queued (${provider}, ${record.input.source})`);
-    this.onChange(record);
-    this.enqueue(record.id);
-    return record;
   }
 
   /** Removes an uploaded temporary file when a submission is refused before it becomes a job. @param {any} input */
@@ -142,6 +152,13 @@ export class SttService {
     await this.store.update(id, (/** @type {any} */ r) => ({ ...r, cancelRequested: true }));
     const controller = this.active.get(id);
     if (controller) { controller.abort(new SttError('job/cancelled', 'cancelled by user')); return this.store.get(id); }
+    const wi = this.pendingRedi.findIndex((w) => w.id === id);
+    if (wi >= 0) {
+      const [w] = this.pendingRedi.splice(wi, 1);
+      const record = await this.store.update(id, (/** @type {any} */ r) => ({ ...r, state: 'done', rediarizing: false, cancelRequested: false, progress: { phase: 'done', percent: 100 } }));
+      this.onChange(record);
+      return this.store.get(id);
+    }
     const i = this.waiting.indexOf(id);
     if (i >= 0) {
       this.waiting.splice(i, 1);
@@ -195,13 +212,38 @@ export class SttService {
 
   /** @param {string} id @param {Record<string,string>} names */
   renameSpeakers(id, names) { return this.pipeline.renameSpeakers(id, names); }
-  /** @param {string} id @param {any} params @param {AbortSignal} [signal] */
-  /** Re-split speakers with a registered abort controller so cancel() works while it runs. */
-  rediarize(id, params) {
+  /**
+   * Re-split speakers with a registered abort controller so cancel() works while it runs.
+   * Re-splits share the queue's `active` slots: entry is mutually exclusive with queued or
+   * running work, and releasing the slot re-kicks the pump so waiting jobs proceed.
+   * @param {string} id @param {any} params
+   */
+  async rediarize(id, params) {
+    // Validate before flipping the record to 'diarizing' (H-3): the pump path can only recover
+    // a job the pipeline can reach — an unknown or still-running job would otherwise wedge in
+    // diarizing forever once the record moved.
+    const job = await this.get(id); // throws job/not-found
+    if (job.state !== 'done') throw new SttError('job/invalid-state', `re-splitting needs a finished job (state is ${job.state})`);
+    // Re-split re-aligns against the stored unit alignment, which only host-side local diarisation
+    // persists — cloud jobs (vendor-side speakers) have no alignment.json and would only fail after
+    // the record was flipped to 'diarizing'. Refuse them here, before any state change.
+    if (!LOCAL_PROVIDERS.includes(job.provider)) throw new SttError('job/invalid-state', `re-splitting only supports local providers (whisper/paraformer), not "${job.provider}"`);
+    if (this.isActive(id) || this.pendingRedi.some((w) => w.id === id)) throw new SttError('job/busy', `job ${id} is already queued, running or re-splitting`);
     const controller = new AbortController();
-    this.active.set(id, controller);
-    return this.pipeline.rediarize(id, params, controller.signal)
-      .finally(() => { this.active.delete(id); });
+    // Queue the re-split behind running transcriptions (shares the same maxConcurrent slots):
+    // the HTTP route 202s immediately and the client watches the job record like any
+    // transcription. Holding the HTTP request open for a minutes-long re-split guarantees a
+    // bogus "connection lost" error from whatever proxy layer cuts first.
+    this.pendingRedi.push({ id, params, controller });
+    // state stays an active one (diarizing) so pollers keep watching; phase=queued until the slot frees
+    void this.store.update(id, (r) => ({ ...r, state: 'diarizing', rediarizing: true, progress: { phase: 'queued', percent: 0 } })).catch(() => {});
+    queueMicrotask(() => this.pump());
+    return { started: true };
+  }
+
+  /** Parse the job's transcript.json, mapping a missing or corrupt file to a proper error. @param {string} id @returns {Promise<any>} */
+  async parsedTranscript(id) {
+    return parseStoredJson(join(this.store.dir(id), 'transcript.json'), 'transcript.json');
   }
 
   /** @param {string} id @param {string} format */
@@ -210,14 +252,14 @@ export class SttService {
     if (!job.result) throw new SttError('job/not-found', 'the job has no transcript yet');
     const text = await readFile(join(this.store.dir(id), `transcript.${format}`), 'utf8').catch(() => undefined);
     if (text !== undefined) return text;
-    return render(format, JSON.parse(await readFile(join(this.store.dir(id), 'transcript.json'), 'utf8')), this.pipeline.renderOptions(format));
+    return render(format, await this.parsedTranscript(id), this.pipeline.renderOptions(format));
   }
 
   /** @param {string} id */
   async transcriptJson(id) {
     const job = await this.get(id);
     if (!job.result) throw new SttError('job/not-found', 'the job has no transcript yet');
-    return JSON.parse(await readFile(join(this.store.dir(id), 'transcript.json'), 'utf8'));
+    return this.parsedTranscript(id);
   }
 
   /** The audio the player should play: the original input when browsers can decode it, else the decoded WAV. @param {string} id */
@@ -286,6 +328,8 @@ export class SttService {
       const cached = this.directUrls.get(id);
       if (cached && cached.file === src.file) return cached.url;
       const url = await this.audio.url(src.file, playableType(src.ext) ?? 'application/octet-stream', `${src.name}.m4a`);
+      // Retire the previous token so stale loopback routes don't accumulate or outlive their file.
+      if (cached) this.audio.revoke(cached.url);
       this.directUrls.set(id, { file: src.file, url });
       return url;
     } catch {
@@ -294,7 +338,11 @@ export class SttService {
   }
 
   /** @param {string} id */
-  forgetDirectUrl(id) { this.directUrls.delete(id); }
+  forgetDirectUrl(id) {
+    const cached = this.directUrls.get(id);
+    this.directUrls.delete(id);
+    if (cached) this.audio?.revoke(cached.url);
+  }
 
   // ───────────────────────── queue ─────────────────────────
 
@@ -305,9 +353,33 @@ export class SttService {
   }
 
   async pump() {
+    while (this.active.size < this.maxConcurrent() && this.pendingRedi.length > 0) {
+      const { id, params, controller } = this.pendingRedi.shift();
+      this.active.set(id, controller);
+      void this.pipeline.rediarize(id, params, controller.signal)
+        .catch((e) => {
+          this.log(`job ${id}: rediarize failed: ${e?.message ?? e}`);
+          // Last-resort recovery (H-3) for failures thrown before pipeline.rediarize's own
+          // catch (unknown job, missing wav, unreadable files, …): without this the record
+          // would stay state=diarizing forever. Idempotent with that inner catch — once the
+          // job is back to done, this update is a no-op.
+          const err = toSttError(e, 'internal');
+          void this.store.update(id, rediarizeRecovery(err)).catch(() => {});
+        })
+        .finally(() => {
+          this.active.delete(id);
+          void this.store.update(id, (r) => ({ ...r, rediarizing: false })).catch(() => {});
+          queueMicrotask(() => this.pump());
+        });
+      await new Promise((r) => setImmediate(r));
+    }
     while (this.active.size < this.maxConcurrent() && this.waiting.length > 0) {
       const id = /** @type {string} */ (this.waiting.shift());
-      if (this.active.has(id)) continue;
+      if (this.active.has(id)) {
+        // The slot is still held (e.g. a re-split owns it): retry on the next pump instead of dropping the job.
+        this.waiting.unshift(id);
+        break;
+      }
       const controller = new AbortController();
       this.active.set(id, controller);
       this.pipeline.run(id, controller.signal)
@@ -388,10 +460,16 @@ export class SttService {
     delete this.modelDownloads[`${kind}/${id}`];
   }
 
-  /** @param {string} kind @param {string} id */
+  /** Remove a downloaded model from disk. @param {string} kind @param {string} id */
   async removeModel(kind, id) {
+    const entry = catalogEntry(kind, id); // unknown kind/id throws instead of falling back to the models root
     await this.cancelDownload(kind, id);
-    await rm(join(this.dataRoot, 'models', MODEL_CATALOG[kind]?.[id]?.dir ?? ''), { recursive: true, force: true });
+    const modelsRoot = resolve(this.dataRoot, 'models');
+    const target = resolve(modelsRoot, entry.dir);
+    if (target !== modelsRoot && !target.startsWith(modelsRoot + sep)) {
+      throw new SttError('model/not-found', `invalid model dir: ${entry.dir}`);
+    }
+    await rm(target, { recursive: true, force: true });
   }
 
   /** Provider list with credential state (never the values). @returns {Promise<any[]>} */
@@ -413,7 +491,7 @@ export class SttService {
   /** @param {string} id */
   providerModel(id) {
     const cfg = this.config.providers?.[id];
-    return id === 'local' ? this.config.whisperModel : id === 'paraformer' ? 'paraformer-zh-2023-09-14' : cfg?.model ?? null;
+    return id === 'whisper' ? this.config.whisperModel : id === 'paraformer' ? 'paraformer-zh-2023-09-14' : cfg?.model ?? null;
   }
 
   /** Live model list for a cloud provider; vendors without a listing endpoint answer from presets.
@@ -429,7 +507,7 @@ export class SttService {
     const p = this.providers.get(id);
     if (!p) throw new SttError('provider/unknown', `unknown provider "${id}"`);
     if (!p.cloud) {
-      if (id === 'local') await this.models.status('whisper', this.config.whisperModel);
+      if (id === 'whisper') await this.models.status('whisper', this.config.whisperModel);
       const engine = await this.engine.ensure(new AbortController().signal);
       return { ok: true, detail: `engine ready on port ${engine.port}` };
     }

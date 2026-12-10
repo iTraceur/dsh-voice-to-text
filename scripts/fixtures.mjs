@@ -10,7 +10,7 @@ export const env = { storage: false, aliyunTemp: true,
 
 export const config = {
   dataRoot: env.dataRoot, threads: 8, defaultProvider: 'paraformer', defaultLanguage: '', whisperModel: 'small', whisperPinLanguage: true, uploadMaxBytes: 2147483648,
-  diarization: { enabled: true, threshold: 0.5, embeddingModel: 'auto', minSpeakers: 1, maxSpeakers: 10 },
+  diarization: { enabled: true, threshold: 0.5, embeddingModel: 'auto', maxSpeakers: 10 },
   units: { maxSeconds: 20, padSeconds: 0.2, minSeconds: 0.3, mergeGapSeconds: 0.5 }, chunkMaxSeconds: 30,
   output: { formats: ['md', 'srt'], dir: '', timestamps: 'segment', srtSpeakerPrefix: 'name: ' },
   jobs: { maxConcurrent: 1, maxDurationMinutes: 240, keepWav: 'auto', retentionDays: 30 },
@@ -26,7 +26,7 @@ export const config = {
 };
 
 export const providers = [
-  { id: 'local', label: 'Whisper (本地, sherpa-onnx)', cloud: false, input: 'local', diarizes: false, defaultModel: 'small', credentials: { scope: null, configured: true, fields: [] } },
+  { id: 'whisper', label: 'Whisper (本地, sherpa-onnx)', cloud: false, input: 'local', diarizes: false, defaultModel: 'small', credentials: { scope: null, configured: true, fields: [] } },
   { id: 'paraformer', label: 'Paraformer 中文 (本地, sherpa-onnx)', cloud: false, input: 'local', diarizes: false, defaultModel: 'paraformer-zh-2023-09-14', credentials: { scope: null, configured: true, fields: [] } },
   { id: 'openai', label: 'OpenAI 兼容接口', cloud: true, input: 'direct', diarizes: false, defaultModel: 'gpt-4o-transcribe', credentials: { scope: 'openai', configured: false, fields: [{ name: 'apiKey', label: 'API Key', secret: true, configured: false }] } },
   { id: 'dashscope', label: '阿里云 Paraformer', cloud: true, input: 'url', diarizes: true, defaultModel: 'paraformer-v2', credentials: { scope: 'dashscope', configured: true, fields: [{ name: 'apiKey', label: 'API Key', secret: true, configured: true }] } },
@@ -81,12 +81,12 @@ export const transcript = {
   diarization: { method: 'pyannote-seg-3-0', embedding: 'zh', threshold: 0.5, numSpeakers: 3 },
 };
 
-export const running = { ...sample, id: 'b39aa0f9-8a7f-4a8a-9f8c-3d1a1a2b3c4d', state: 'transcribing', createdAt: now - 14 * 60000, updatedAt: now - 20000, provider: 'local', model: 'whisper-small-int8', progress: { phase: 'transcribing', percent: 61, unit: 12, unitTotal: 20 }, result: null, speakerNames: {}, timings: { queuedAt: now - 14 * 60000, startedAt: now - 13 * 60000 }, input: { ...sample.input, name: 'weekly-sync.m4a', size: 89400000, durationSeconds: 1210 } };
+export const running = { ...sample, id: 'b39aa0f9-8a7f-4a8a-9f8c-3d1a1a2b3c4d', state: 'transcribing', createdAt: now - 14 * 60000, updatedAt: now - 20000, provider: 'whisper', model: 'whisper-small-int8', progress: { phase: 'transcribing', percent: 61, unit: 12, unitTotal: 20 }, result: null, speakerNames: {}, timings: { queuedAt: now - 14 * 60000, startedAt: now - 13 * 60000 }, input: { ...sample.input, name: 'weekly-sync.m4a', size: 89400000, durationSeconds: 1210 } };
 export const downloading = { ...running, id: 'a39aa0f9-8a7f-4a8a-9f8c-3d1a1a2b3c4a', state: 'queued', createdAt: now - 3 * 60000, progress: { phase: 'queued', percent: 0 }, input: { ...sample.input, name: '客户访谈-0312.mp3' } };
 export const failed = { ...sample, id: 'c39aa0f9-8a7f-4a8a-9f8c-3d1a1a2b3c4e', state: 'failed', createdAt: now - 26 * H, provider: 'dashscope', model: 'paraformer-v2', error: { code: 'provider/credentials-missing', message: '阿里云 Paraformer 还没有配置 API Key。', retryable: true }, result: null, speakerNames: {}, progress: { phase: 'done', percent: 100 }, input: { ...sample.input, name: '路演彩排.mp4' } };
 export const cancelled = { ...sample, id: 'd39aa0f9-8a7f-4a8a-9f8c-3d1a1a2b3c4f', state: 'cancelled', createdAt: now - 5 * 86400000, error: { code: 'job/cancelled', message: 'cancelled', retryable: false }, result: null, speakerNames: {}, progress: { phase: 'done', percent: 100 }, input: { ...sample.input, name: '播客-第12期.flac' } };
 export const yesterday = { ...sample, id: 'e39aa0f9-8a7f-4a8a-9f8c-3d1a1a2b3c50', state: 'done', createdAt: now - 26 * H, updatedAt: now - 26 * H + 21000, provider: 'paraformer', input: { ...sample.input, name: 'interview-zh-01.wav', durationSeconds: 842 }, result: { ...sample.result, durationSeconds: 842, segments: 61, speakers: 2 } };
-export const lastWeek = { ...sample, id: 'f39aa0f9-8a7f-4a8a-9f8c-3d1a1a2b3c51', state: 'done', createdAt: now - 6 * 86400000, provider: 'local', model: 'whisper-small-int8', input: { ...sample.input, name: 'all-hands-en.m4a', durationSeconds: 3625 }, result: { ...sample.result, durationSeconds: 3625, segments: 240, speakers: 4 } };
+export const lastWeek = { ...sample, id: 'f39aa0f9-8a7f-4a8a-9f8c-3d1a1a2b3c51', state: 'done', createdAt: now - 6 * 86400000, provider: 'whisper', model: 'whisper-small-int8', input: { ...sample.input, name: 'all-hands-en.m4a', durationSeconds: 3625 }, result: { ...sample.result, durationSeconds: 3625, segments: 240, speakers: 4 } };
 
 export const jobs = [downloading, running, sample, yesterday, lastWeek, failed, cancelled];
 

@@ -9,7 +9,7 @@ export const PANEL_ID = 'stt-transcriber';
 
 /** Provider ids, labels (for UI + tool descriptions) and which one is the default. */
 export const PROVIDER_LABELS = /** @type {Record<string, string>} */ ({
-  local: 'Whisper',
+  whisper: 'Whisper',
   paraformer: 'Paraformer 中文',
   openai: 'OpenAI 兼容接口',
   dashscope: '阿里云百炼',
@@ -18,6 +18,10 @@ export const PROVIDER_LABELS = /** @type {Record<string, string>} */ ({
 });
 export const PROVIDER_IDS = Object.keys(PROVIDER_LABELS);
 export const CLOUD_PROVIDERS = ['openai', 'dashscope', 'volcengine', 'xfyun'];
+/** Engines that run on this device (vs vendor cloud APIs). One id per engine, not per location. */
+export const LOCAL_PROVIDERS = PROVIDER_IDS.filter((id) => !CLOUD_PROVIDERS.includes(id));
+/** Records written before the local→whisper rename carry provider 'local'; map it for display/gating. */
+export const normalizeProvider = (id) => (id === 'local' ? 'whisper' : id);
 
 /** Secret records of the DSH credential seam (`<plugin id>/<scope>` → grant payload fields). */
 export const SECRET_SCOPES = /** @type {Record<string, { label: string, fields: { name: string, label: string, secret: boolean }[] }>} */ ({
@@ -32,6 +36,9 @@ export const PROVIDER_SECRET_SCOPE = /** @type {Record<string, string>} */ ({ op
 
 export const OUTPUT_FORMATS = ['md', 'srt', 'json', 'txt'];
 
+/** Hard cap for JSON request bodies, in bytes; host and worker both enforce it (SEC2). */
+export const MAX_JSON_BODY_BYTES = 1024 * 1024;
+
 export const JOB_STATES = [
   'queued', 'probing', 'decoding', 'uploading', 'diarizing', 'transcribing', 'merging', 'exporting',
   'done', 'failed', 'cancelled',
@@ -43,6 +50,7 @@ export const TERMINAL_STATES = ['done', 'failed', 'cancelled'];
 export const ERROR_CODES = /** @type {const} */ ({
   ENV_FFMPEG_MISSING: 'env/ffmpeg-missing',
   ENV_FFPROBE_MISSING: 'env/ffprobe-missing',
+  ENV_DECODE_FAILED: 'env/decode-failed',
   INPUT_NOT_FOUND: 'input/not-found',
   INPUT_PATH_DENIED: 'input/path-denied',
   INPUT_TOO_LARGE: 'input/too-large',
@@ -67,15 +75,14 @@ export const ERROR_CODES = /** @type {const} */ ({
   JOB_INTERRUPTED: 'job/interrupted',
   JOB_NO_SPEECH: 'job/no-speech',
   JOB_NOT_FOUND: 'job/not-found',
+  JOB_BUSY: 'job/busy',
+  NETWORK_TIMEOUT: 'network/timeout',
+  NETWORK_UNREACHABLE: 'network/unreachable',
+  UPLOAD_CANCELLED: 'upload/cancelled',
+  UPLOAD_TOO_LARGE: 'upload/too-large',
+  CONFIG_INVALID: 'config/invalid',
   INTERNAL: 'internal/error',
 });
-
-/** Retryable error codes. */
-export const RETRYABLE_CODES = new Set([
-  'env/ffmpeg-missing', 'env/ffprobe-missing', 'model/download-failed', 'model/checksum-mismatch',
-  'worker/crashed', 'worker/timeout', 'job/cancelled', 'job/interrupted', 'provider/timeout',
-  'provider/server', 'provider/quota', 'storage/upload-failed', 'internal/error',
-]);
 
 /** Browser-playable extensions by MIME type; anything else falls back to the decoded WAV. */
 export const PLAYABLE_MIME = /** @type {Record<string, string>} */ ({

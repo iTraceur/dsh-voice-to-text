@@ -4,21 +4,22 @@
  */
 import Schema from '@deepseek-ai/schemastery';
 import { DEFAULT_HALLUCINATION_PHRASES } from '../shared/constants.js';
-import { DEFAULT_DIARIZATION, MODEL_CATALOG, MODEL_ORIGINS } from '../shared/models.js';
+import { DEFAULT_DIARIZATION, DIARIZATION_RANGES, MODEL_CATALOG, MODEL_ORIGINS } from '../shared/models.js';
 
 const provider = (list) => Schema.union(list).description('Which provider handles a new job by default.');
 const num = (fallback, min, max, step = 0.1) => Schema.number().min(min).max(max).step(step).default(fallback);
 const nat = (fallback, min, max) => Schema.natural().min(min).max(max).default(fallback);
+const ranged = (fallback, /** @type {{ min: number, max: number, step: number }} */ r) => Schema.number().min(r.min).max(r.max).step(r.step).default(fallback);
 
 export const Config = Schema.object({
   dataRoot: Schema.string().description('Where models, uploads, transcripts and job state live. Empty = ~/.dsh/data/dsh-voice-to-text.').default(''),
   threads: nat(4, 1, 32).description('ONNX Runtime intra-op threads for local models (0 = auto).'),
-  defaultProvider: provider(['local', 'paraformer', 'openai', 'dashscope', 'volcengine', 'xfyun']).default('local'),
+  defaultProvider: provider(['whisper', 'paraformer', 'openai', 'dashscope', 'volcengine', 'xfyun']).default('whisper'),
   defaultLanguage: Schema.string().description('Default language hint for Whisper (ISO code such as zh, en, ja). Empty = detect automatically and keep one language for the whole recording.').default(''),
   whisperModel: Schema.union(['tiny', 'base', 'small', 'medium', 'large-v3']).description('Default local Whisper model (int8).').default('small'),
   whisperPinLanguage: Schema.boolean().description('Pin Whisper\'s detected language after the first unit so every unit is transcribed in the same language.').default(true),
   ffmpegPath: Schema.string().description('Path to ffmpeg. Empty = bundled binary, then PATH.').default(''),
-  modelOrigins: Schema.array(Schema.string().pattern(/^https?:\/\/./)).description('Hugging Face-compatible origins probed for model downloads (first to answer wins).').default([...MODEL_ORIGINS]),
+  modelOrigins: Schema.array(Schema.string().pattern(/^https:\/\/./)).description('Hugging Face-compatible origins probed for model downloads (first to answer wins).').default([...MODEL_ORIGINS]),
 
   paraformer: Schema.object({
     hotwords: Schema.dict(Schema.string()).description('Hotword → boosting score (e.g. 20). Empty score = use default).').default({}),
@@ -27,10 +28,10 @@ export const Config = Schema.object({
 
   diarization: Schema.object({
     enabled: Schema.boolean().description('Run speaker diarization for new jobs.').default(true),
-    shortTurnSeconds: num(DEFAULT_DIARIZATION.shortTurnSeconds, 0, 5, 0.1).description('Short-turn smoothing cap: turns below this join the temporally closer neighbour longer than 3s; 0 disables.'),
+    shortTurnSeconds: ranged(DEFAULT_DIARIZATION.shortTurnSeconds, DIARIZATION_RANGES.shortTurnSeconds).description('Short-turn smoothing cap: turns below this join the temporally closer neighbour longer than 3s; 0 disables.'),
     embeddingModel: Schema.union(['auto', ...Object.keys(MODEL_CATALOG.embedding)]).description('Speaker embedding model; auto picks by language.').default('auto'),
-    threshold: num(DEFAULT_DIARIZATION.threshold, 0.3, 0.9, 0.01).description('Clustering threshold: higher = fewer speakers (clusters merge more easily).'),
-    maxSpeakers: nat(10, 1, 50).description('Upper bound when speakerCount is not given.'),
+    threshold: ranged(DEFAULT_DIARIZATION.threshold, DIARIZATION_RANGES.threshold).description('Clustering threshold: higher = fewer speakers (clusters merge more easily).'),
+    maxSpeakers: nat(10, DIARIZATION_RANGES.maxSpeakers.min, DIARIZATION_RANGES.maxSpeakers.max).description('Upper bound when speakerCount is not given.'),
   }),
 
   units: Schema.object({
@@ -64,7 +65,7 @@ export const Config = Schema.object({
 
   providers: Schema.object({
     openai: Schema.object({
-      baseUrl: Schema.string().pattern(/^https?:\/\/./).default('https://api.openai.com/v1'),
+      baseUrl: Schema.string().pattern(/^https:\/\/./).default('https://api.openai.com/v1'),
       model: Schema.string().default('gpt-4o-transcribe'),
       responseFormat: Schema.union(['auto', 'verbose_json', 'json', 'text']).description('Response format for /audio/transcriptions; auto = verbose_json unless the model is gpt-4o*.').default('auto'),
       temperature: num(0, 0, 1, 0.1).description('Sampling temperature (0 = greedy).'),
@@ -72,20 +73,20 @@ export const Config = Schema.object({
       unitFallback: Schema.boolean().description('Fall back to per-unit uploads when the file is too large or timestamps are unavailable.').default(true),
     }),
     dashscope: Schema.object({
-      baseUrl: Schema.string().pattern(/^https?:\/\/./).default('https://dashscope.aliyuncs.com/api/v1'),
+      baseUrl: Schema.string().pattern(/^https:\/\/./).default('https://dashscope.aliyuncs.com/api/v1'),
       model: Schema.string().default('paraformer-v2'),
       enableSpeakerDiary: Schema.boolean().description('Use DashScope built-in speaker diarization instead of the local one.').default(false),
       temporaryOss: Schema.boolean().description('Fall back to DashScope\'s built-in temporary OSS when own object storage is not enabled or its upload fails.').default(true),
       vocabularyId: Schema.string().description('DashScope hot-word vocabulary (vocabulary_id). Empty = none.').default(''),
     }),
     volcengine: Schema.object({
-      baseUrl: Schema.string().pattern(/^https?:\/\/./).default('https://openspeech.bytedance.com/api/v3'),
+      baseUrl: Schema.string().pattern(/^https:\/\/./).default('https://openspeech.bytedance.com/api/v3'),
       model: Schema.string().default('bigmodel'),
       resourceId: Schema.string().description('X-Api-Resource-Id of the big-model ASR service.').default('volc.bigasr.auc.trellis'),
       ssdVersion: Schema.string().description('ssd_version of the resource (empty = provider default).').default(''),
     }),
     xfyun: Schema.object({
-      baseUrl: Schema.string().pattern(/^https?:\/\/./).default('https://raasr.xfyun.cn'),
+      baseUrl: Schema.string().pattern(/^https:\/\/./).default('https://raasr.xfyun.cn'),
       roleType: Schema.string().description('LFASR role type (empty = no role differentiation).').default(''),
       pollSeconds: nat(5, 1, 30).description('Polling interval while the vendor transcribes.'),
     }),
@@ -104,14 +105,30 @@ export const Config = Schema.object({
   }),
 });
 
-/** Resolve a config against defaults (the Host passes a plain object). Renamed keys are carried over so a saved
- *  config keeps working. @param {any} raw */
+/** Top-level config keys the PUT /config endpoint may edit — derived from the schema so the
+ *  whitelist can never drift from `Config` itself (the schemastery fork exposes sub-schemas on `.dict`). */
+export const CONFIG_KEYS = new Set(Object.keys(Config.dict));
+
+/** Resolve a config against defaults (the Host passes a plain object). Legacy shapes are migrated so a saved
+ *  config keeps working: renamed dashscope keys, and provider baseUrls / modelOrigins saved under http://
+ *  before the schema enforced https (credentials must not cross plain http; storage.endpoint still allows
+ *  it for local MinIO).
+ *  @param {any} raw */
 export function resolveConfig(raw) {
-  const dashscope = raw?.providers?.dashscope;
+  const providers = raw?.providers && Object.fromEntries(Object.entries(raw.providers).map(([name, p]) => [
+    name,
+    typeof p?.baseUrl === 'string' && p.baseUrl.startsWith('http://') ? { ...p, baseUrl: `https://${p.baseUrl.slice('http://'.length)}` } : p,
+  ]));
+  const modelOrigins = Array.isArray(raw?.modelOrigins)
+    ? raw.modelOrigins.map((/** @type {unknown} */ o) => (typeof o === 'string' && o.startsWith('http://') ? `https://${o.slice('http://'.length)}` : o))
+    : undefined;
+  const migrated = { ...raw, ...(providers ? { providers } : {}), ...(modelOrigins ? { modelOrigins } : {}) };
+  if (migrated?.defaultProvider === 'local') migrated.defaultProvider = 'whisper'; // legacy provider id
+  const dashscope = migrated?.providers?.dashscope;
   if (dashscope && 'phraseId' in dashscope) {
     const { phraseId, ...rest } = dashscope;
     if (phraseId && !rest.vocabularyId) rest.vocabularyId = phraseId;
-    return Config({ ...raw, providers: { ...raw.providers, dashscope: rest } });
+    return Config({ ...migrated, providers: { ...migrated.providers, dashscope: rest } });
   }
-  return Config(raw);
+  return Config(migrated);
 }

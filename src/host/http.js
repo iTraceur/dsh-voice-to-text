@@ -7,31 +7,7 @@ import { basename } from 'node:path';
 import { PLAYABLE_MIME } from '../shared/constants.js';
 import { SttError } from './errors.js';
 
-const MAX_JSON_BYTES = 1024 * 1024;
-
-/** Read a request body fully, enforcing a byte limit. @param {import('node:http').IncomingMessage} req @param {number} [limit] @returns {Promise<Buffer>} */
-export function readBody(req, limit = MAX_JSON_BYTES) {
-  return new Promise((resolve, reject) => {
-    const declared = Number(req.headers['content-length']);
-    if (Number.isFinite(declared) && declared > limit) { reject(new SttError('upload/too-large', `request body exceeds ${limit} bytes`)); req.resume(); return; }
-    const chunks = [];
-    let size = 0;
-    req.on('data', (/** @type {Buffer} */ c) => {
-      size += c.length;
-      if (size > limit) { reject(new SttError('upload/too-large', `request body exceeds ${limit} bytes`)); req.destroy(); return; }
-      chunks.push(c);
-    });
-    req.on('end', () => resolve(Buffer.concat(chunks)));
-    req.on('error', reject);
-  });
-}
-
-/** @param {import('node:http').IncomingMessage} req @returns {Promise<any>} */
-export async function readJson(req) {
-  const buf = await readBody(req);
-  if (buf.length === 0) return {};
-  try { return JSON.parse(buf.toString('utf8')); } catch { throw new SttError('upload/invalid-file', 'request body is not valid JSON'); }
-}
+export { readBody, readJson } from '../shared/http.js';
 
 /** @param {import('node:http').ServerResponse} res @param {number} status @param {unknown} body @param {Record<string,string>} [headers] */
 export function sendJson(res, status, body, headers = {}) {
@@ -58,9 +34,17 @@ export function statusFor(code) {
   if (code === 'provider/consent-required') return 403;
   if (code === 'provider/credentials-missing' || code === 'provider/auth-failed') return 401;
   if (code === 'provider/rate-limited') return 429;
-  if (code.startsWith('job/') && code !== 'job/interrupted' && code !== 'job/cancelled') return 404;
-  if (code.startsWith('model/') && code.endsWith('/missing')) return 404;
-  if (code.startsWith('env/')) return 503;
+  if (code === 'job/not-found') return 404;
+  // The job exists but cannot serve the request in its current state (already running, not
+  // finished, its decoded wav was cleaned up): a conflict, not a missing resource.
+  if (code === 'job/busy' || code === 'job/invalid-state' || code === 'job/wav-missing') return 409;
+  if (code.startsWith('job/')) return 404;
+  // Unknown model identifier or an uninstalled model — a missing resource (M3: model/not-found
+  // used to fall through to 500); download failures keep the 500 fallback below.
+  if (code === 'model/not-found' || (code.startsWith('model/') && code.endsWith('/missing'))) return 404;
+  // A missing environment dependency (ffmpeg, …) is a user-fixable setup problem, not a
+  // transient server overload: report it as 4xx so clients do not treat it as retryable-server.
+  if (code.startsWith('env/')) return 409;
   return 500;
 }
 

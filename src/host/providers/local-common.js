@@ -2,7 +2,8 @@
  * Shared pieces of the local providers: model installation with progress, VAD, diarisation and
  * hotword file writing.
  */
-import { mkdir, stat, writeFile } from 'node:fs/promises';
+import { createHash, randomUUID } from 'node:crypto';
+import { mkdir, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { normalizeTurns, renumberSpeakers, smoothTurns } from '../../shared/align.js';
 import { DEFAULT_DIARIZATION, catalogEntry, modelsForJob } from '../../shared/models.js';
@@ -40,23 +41,38 @@ export async function ensureModels(models, entries, hooks = {}) {
   return dirs;
 }
 
-/** @param {Record<string, string>} dirs @param {string} kind @param {string} id @param {...string} files */
-/** Names of the files that exist in `dir`, in the given order. @param {string} dir @param {string[]} names */
+/**
+ * First of `names` that exists as a file in `dir`.
+ * @param {string} dir @param {string[]} names @returns {Promise<string>}
+ */
 export async function firstExisting(dir, names) {
-  const out = [];
   for (const name of names) {
-    const ok = await stat(join(dir, name)).then((s) => s.isFile(), () => false);
-    if (ok) out.push(name);
+    if (await stat(join(dir, name)).then((s) => s.isFile(), () => false)) return name;
   }
-  if (out.length === 0) throw new SttError('model/missing', `none of ${names.join(', ')} found in ${dir}`);
-  return out;
+  throw new SttError('model/missing', `none of ${names.join(', ')} found in ${dir}`);
 }
 
+/** @param {Record<string, string>} dirs @param {string} kind @param {string} id @param {...string} files */
 export function modelPath(dirs, kind, id, ...files) {
   const dir = dirs[`${kind}/${id}`];
   if (!dir) throw new SttError('model/missing', `model ${kind}/${id} was not installed`);
   return join(dir, ...files);
 }
+
+/** Write via a temp file + rename so a crash never leaves a truncated file on disk. @param {string} file @param {string} data */
+export async function writeAtomic(file, data) {
+  const tmp = `${file}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
+  try {
+    await writeFile(tmp, data);
+    await rename(tmp, file);
+  } catch (/** @type {any} */ e) {
+    await rm(tmp, { force: true }).catch(() => {});
+    throw e;
+  }
+}
+
+/** Hotword files are content-addressed and outlive their job (concurrent workers share them); prune by mtime so distinct sets don't accumulate forever. */
+const HOTWORDS_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 
 /**
  * Write the hotword list in the format sherpa-onnx reads: one `phrase score` pair per line.
@@ -66,10 +82,21 @@ export function modelPath(dirs, kind, id, ...files) {
 export async function writeHotwords(dataRoot, hotwords, defaultScore) {
   const entries = Object.entries(hotwords ?? {}).map(([w, s]) => [w.trim(), Number(s)]).filter(([w]) => w);
   if (entries.length === 0) return undefined;
+  const text = entries.map(([w, s]) => `${w} ${Number.isFinite(s) && s > 0 ? s : defaultScore}`).join('\n') + '\n';
   const dir = join(dataRoot, 'hotwords');
   await mkdir(dir, { recursive: true });
-  const path = join(dir, 'paraformer-hotwords.txt');
-  await writeFile(path, entries.map(([w, s]) => `${w} ${Number.isFinite(s) && s > 0 ? s : defaultScore}`).join('\n') + '\n');
+  // Content-addressed name + atomic replace: concurrent jobs with different sets cannot clobber
+  // each other's file while a worker is building its recognizer from it.
+  const name = `${createHash('sha256').update(text).digest('hex').slice(0, 16)}.txt`;
+  const path = join(dir, name);
+  await writeAtomic(path, text);
+  // No natural owner deletes these files (a worker may read them across jobs), so fall back to age.
+  const cutoff = Date.now() - HOTWORDS_TTL_MS;
+  for (const f of await readdir(dir)) {
+    if (f === name) continue;
+    const mtime = await stat(join(dir, f)).then((/** @type {import('node:fs').Stats} */ s) => s.mtimeMs, () => 0);
+    if (mtime && mtime < cutoff) await rm(join(dir, f), { force: true }).catch(() => {});
+  }
   return path;
 }
 

@@ -3,7 +3,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { api } from './api.js';
 import { t } from './i18n.js';
 import { CLOUD_PROVIDERS, OUTPUT_FORMATS } from '../shared/index.js';
-import { Button, Callout, Chips, Field, Icon, IconButton, Meter, NumberInput, SectionLabel, Select, Spinner, Toggle, bytes, clock, cx, dateLong, stamp, engineLabel} from './components.jsx';
+import { Button, Callout, Chips, Field, HitOverlay, Icon, IconButton, Meter, NumberInput, SectionLabel, Select, Spinner, Toggle, bytes, clock, cx, dateLong, stamp, engineLabel} from './components.jsx';
 import { languageOptions } from './Transcript.jsx';
 
 export function humanDuration(sec) {
@@ -86,8 +86,11 @@ function ActiveStrip({ jobs, onOpen, onCancel }) {
   return (
     <section className="stt-active" aria-label={t('home.running')}>
       {jobs.map((job) => (
-        <div key={job.id} className="stt-active-card" role="button" tabIndex={0} onClick={() => onOpen(job.id)} onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onOpen(job.id); } }}>
-          <span className="stt-active-glyph"><Spinner size={16} /></span>
+        <div key={job.id} className="stt-active-card">
+          {/* Cover carries the open semantics; the cancel button stays a sibling, not a descendant. */}
+          <HitOverlay label={job.input?.name || job.id} onActivate={() => onOpen(job.id)} />
+          {/* Same spinning mark as the task list / stage card (Icon refresh + .is-spin). */}
+          <span className="stt-active-glyph"><Icon name="refresh" size={16} strokeWidth={2} className="is-spin" /></span>
           <div className="stt-active-main">
             <div className="stt-active-title">{job.input?.name || job.id}</div>
             <div className="stt-active-meta"><span>{t(`phase.${job.progress?.phase ?? 'queued'}`)}</span><span className="stt-active-pct">{Math.round(pct(job))}%</span></div>
@@ -141,7 +144,7 @@ function EngineGrid({ providers, value, onChange }) {
   );
 }
 
-function Composer({ draft, setDraft, providers, config, env, uploading, onPickFile, onStart, onSettings }) {
+function Composer({ draft, setDraft, providers, config, env, uploading, onPickFile, onStart, onSettings, onCancelUpload }) {
   const inputRef = useRef(null);
   const [drag, setDrag] = useState(false);
   const provider = providers.find((p) => p.id === draft.provider);
@@ -170,8 +173,8 @@ function Composer({ draft, setDraft, providers, config, env, uploading, onPickFi
                 <span className="stt-file-glyph"><Icon name="file-audio" size={20} /></span>
                 <div className="stt-file-main">
                   <div className="stt-file-name" title={draft.file.name}>{draft.file.name}</div>
-                  <div className="stt-file-meta">{bytes(draft.file.size)}{uploading ? <><span aria-hidden="true"> · </span>{t('home.uploading', { p: Math.round(uploading * 100) })}</> : null}</div>
-                  {uploading != null ? <Meter value={uploading * 100} className="is-thin" /> : null}
+                  <div className="stt-file-meta">{bytes(draft.file.size)}{uploading ? <><span aria-hidden="true"> · </span>{t('home.uploading', { p: Math.round(uploading.p * 100) })}</> : null}</div>
+                  {uploading != null ? <Meter value={uploading.p * 100} className="is-thin" /> : null}
                 </div>
                 {!uploading ? <IconButton icon="x" label={t('home.removeFile')} onClick={(e) => { e.stopPropagation(); setDraft((d) => ({ ...d, file: null })); }} /> : null}
               </div>
@@ -236,9 +239,12 @@ function Composer({ draft, setDraft, providers, config, env, uploading, onPickFi
       <footer className="stt-comp-foot">
         <span className="stt-comp-hint"><Icon name="terminal" size={14} />{t('home.agentHint')}</span>
         <div className="stt-comp-actions">
-          {draft.file ? <Button onClick={() => setDraft((d) => ({ ...d, file: null }))} disabled={uploading != null}>{t('common.cancel')}</Button> : null}
+          {draft.file && uploading == null ? <Button onClick={() => setDraft((d) => ({ ...d, file: null }))}>{t('common.cancel')}</Button> : null}
+          {/* Submitting can no longer be cancelled (the transfer is done) — no fake cancel button. */}
+          {uploading?.phase === 'upload' ? <Button onClick={onCancelUpload}>{t('common.cancelUpload')}</Button> : null}
           <Button variant="primary" size="lg" icon="wave" onClick={onStart} disabled={!draft.file || uploading != null}>
-            {uploading != null ? <Spinner /> : null}{uploading != null ? t('home.uploading', { p: Math.round(uploading * 100) }) : t('home.start')}
+            {uploading != null ? <Spinner /> : null}
+            {uploading == null ? t('home.start') : uploading.phase === 'submit' ? t('common.submitting') : t('home.uploading', { p: Math.round(uploading.p * 100) })}
           </Button>
         </div>
       </footer>
@@ -258,13 +264,13 @@ function Steps() {
   );
 }
 
-export function Home({ jobs, config, providers, env, draft, setDraft, uploading, onPickFile, onStart, onOpen, onCancel, onSettings }) {
+export function Home({ jobs, config, providers, env, draft, setDraft, uploading, onPickFile, onStart, onOpen, onCancel, onCancelUpload, onSettings }) {
   const running = jobs.filter((j) => j.state === 'queued' || (j.progress?.percent != null && j.state !== 'done' && j.state !== 'failed' && j.state !== 'cancelled'));
   return (
     <div className="stt-home">
       <Masthead jobs={jobs} onOpen={onOpen} />
       {running.length ? <ActiveStrip jobs={running} onOpen={onOpen} onCancel={onCancel} /> : null}
-      <Composer draft={draft} setDraft={setDraft} providers={providers} config={config} env={env} uploading={uploading} onPickFile={onPickFile} onStart={onStart} onSettings={onSettings} />
+      <Composer draft={draft} setDraft={setDraft} providers={providers} config={config} env={env} uploading={uploading} onPickFile={onPickFile} onStart={onStart} onSettings={onSettings} onCancelUpload={onCancelUpload} />
       {jobs.length === 0 ? <Steps /> : null}
     </div>
   );
@@ -273,9 +279,13 @@ export function Home({ jobs, config, providers, env, draft, setDraft, uploading,
 /* ───────────────────── stage card (job in flight) ───────────────────── */
 export function Progress({ job, onCancel }) {
   const cloud = CLOUD_PROVIDERS.includes(job.provider);
-  const diar = !cloud && job.request?.diarization !== false;
-  const phases = useMemo(() => ['probing', 'decoding', ...(cloud ? ['uploading'] : []), ...(diar ? ['diarizing'] : []), 'transcribing', 'merging', 'exporting'], [cloud, diar]);
   const phase = job.progress?.phase ?? 'queued';
+  // A re-split (host rediarize) runs on an already-finished job and drives state=diarizing again;
+  // the host's explicit rediarizing flag marks it. It queues (phase=queued) before a slot frees,
+  // then runs (phase=diarizing) — show just that one step instead of the full transcription pipeline.
+  const rediar = Boolean(job.rediarizing);
+  const diar = rediar || (!cloud && job.request?.diarization !== false);
+  const phases = useMemo(() => rediar ? ['diarizing'] : ['probing', 'decoding', ...(cloud ? ['uploading'] : []), ...(diar ? ['diarizing'] : []), 'transcribing', 'merging', 'exporting'], [cloud, diar, rediar]);
   // Model downloads happen inside a step: recognition models belong to transcribing, the rest to diarizing.
   const asrDownload = /whisper|paraformer|punct/i.test(job.progress?.model ?? '');
   const cur = phase === 'queued' ? -1 : phase === 'downloading' ? Math.max(0, phases.indexOf(diar && !asrDownload ? 'diarizing' : 'transcribing')) : phases.indexOf(phase);
@@ -288,7 +298,7 @@ export function Progress({ job, onCancel }) {
   return (
     <div className="stt-stage-wrap">
       <section className="stt-stage" aria-live="polite">
-        <div className="stt-kicker">{t('stage.kicker', { p })}</div>
+        <div className="stt-kicker">{t(`phase.${phase}`)} · {p}%</div>
         <h1 className="stt-display is-sm">{job.input?.name || job.id}</h1>
         <div className="stt-meta">
           <span>{engineLabel(job, t)}</span>
@@ -299,7 +309,7 @@ export function Progress({ job, onCancel }) {
         <ol className="stt-steps-line">
           {phases.map((id, i) => (
             <li key={id} className={cx('stt-step-line', i < cur && 'is-done', i === cur && 'is-active')}>
-              <span className="stt-step-node">{i < cur ? <Icon name="check" size={12} strokeWidth={2.4} /> : i === cur ? <Spinner size={12} /> : null}</span>
+              <span className="stt-step-node">{i < cur ? <Icon name="check" size={12} strokeWidth={2.4} /> : i === cur ? <Icon name="refresh" size={13} strokeWidth={2} className="is-spin" /> : null}</span>
               <span className="stt-step-label">{t(`phase.${id}`)}</span>
             </li>
           ))}

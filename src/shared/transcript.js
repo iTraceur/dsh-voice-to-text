@@ -66,10 +66,11 @@ export function buildTranscript(params) {
 
 /** Apply user renames (`{ spk_0: '张三' }`) to a transcript and recompute nothing else. @param {Transcript} t @param {Record<string,string>} renames */
 export function applySpeakerRenames(t, renames) {
-  for (const s of t.speakers) {
-    if (renames && typeof renames[s.id] === 'string') s.name = renames[s.id].trim();
-  }
-  return t;
+  // Immutable: returns a new transcript; the input is left untouched.
+  return {
+    ...t,
+    speakers: t.speakers.map((s) => (renames && typeof renames[s.id] === 'string' ? { ...s, name: renames[s.id].trim() } : s)),
+  };
 }
 
 /** Display name for a speaker: the user's rename, else the default label. @param {Transcript} t @param {string} id */

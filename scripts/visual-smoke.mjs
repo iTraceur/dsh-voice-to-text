@@ -23,6 +23,7 @@ const themeCss = (file, fallback) => {
   try {
     return execFileSync('node', [path.join(root, '.tools/asar.mjs'), 'cat', `dsh/node_modules/@deepseek-ai/dsh-client-ui-theme/src/styles/${file}`], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'] });
   } catch {
+    console.warn('[visual-smoke] DSH theme sheet unavailable, falling back to a minimal sheet');
     return existsSync(fallback) ? require('node:fs').readFileSync(fallback, 'utf8') : 'body{--dsw-alias-bg-base:#fff;--dsw-alias-label-primary:#111}';
   }
 };

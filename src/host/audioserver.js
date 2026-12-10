@@ -40,6 +40,17 @@ export class AudioServer {
     return `http://127.0.0.1:${this.port}/a/${token}/${encodeURIComponent(name ?? 'audio')}`;
   }
 
+  /**
+   * Drop a previously issued route so its token stops resolving immediately.
+   * @param {string} url a URL previously returned by {@link AudioServer.url}
+   */
+  revoke(url) {
+    // The token is the second path segment of an issued URL (/a/<token>/<name>) and base64url
+    // contains no '/', so this parse is exact; an unknown URL matches nothing — same no-op as before.
+    const token = new URL(url).pathname.split('/')[2];
+    if (token) this.routes.delete(token);
+  }
+
   /** Start the listener once; concurrent callers share the same startup. */
   async ensure() {
     if (this.server) return;
@@ -72,7 +83,12 @@ export class AudioServer {
   }
 
   stop() {
-    if (this.server) this.server.close();
+    if (this.server) {
+      // Tokens are revoked on stop, so lingering keep-alive sockets would only ever hit 404s and
+      // keep the process from exiting promptly — drop them with the listener.
+      this.server.closeAllConnections?.();
+      this.server.close();
+    }
     this.server = null;
     this.routes.clear();
   }

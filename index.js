@@ -52,7 +52,7 @@ export function apply(ctx, rawConfig) {
   const models = new ModelStore(dataRoot, { origins: config.modelOrigins, fetch: fetchImpl, log, spawn });
   const engine = new EngineClient({ spawn, workerPath: WORKER_PATH, cwd: dataRoot, log });
   const providers = new Map([
-    ['local', createWhisperProvider({ dataRoot })],
+    ['whisper', createWhisperProvider({ dataRoot })],
     ['paraformer', createParaformerProvider({ dataRoot })],
     ['openai', createOpenAiProvider(fetchImpl)],
     ['dashscope', createDashscopeProvider(fetchImpl)],

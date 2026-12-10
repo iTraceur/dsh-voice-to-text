@@ -3,7 +3,7 @@
 // headings, monospace for timecodes, motion driven by the token curves/timings declared in styles.css.
 import React, { Component, useEffect, useRef, useState } from 'react';
 import { t } from './i18n.js';
-import { DEFAULT_DIARIZATION, EMBEDDING_OPTIONS } from '../shared/models.js';
+import { DEFAULT_DIARIZATION, DIARIZATION_RANGES, EMBEDDING_OPTIONS } from '../shared/models.js';
 
 export function cx(...parts) { return parts.filter(Boolean).join(' '); }
 
@@ -122,7 +122,7 @@ export function speakerStyle(index) {
 /** Short engine label for dense rows: "Whisper small", "Paraformer 中文", "阿里云 Paraformer"… */
 export function engineLabel(job, t) {
   const name = t(`engine.${job.provider}`);
-  if (job.provider === 'local' && job.model) return String(job.model).replace(/^whisper-/, 'Whisper ').replace(/-int8$/, '');
+  if (job.provider === 'whisper' && job.model) return String(job.model).replace(/^whisper-/, 'Whisper ').replace(/-int8$/, '');
   return name;
 }
 
@@ -206,6 +206,16 @@ export function SwitchRow({ label, help, on, onChange, disabled, children }) {
 }
 
 /* ───────────────────── controls ───────────────────── */
+/** Transparent row cover carrying open/select semantics so real action buttons stay siblings,
+ *  never nested controls. Enter/Space activate it like a click; `aria` spreads extra attributes
+ *  (aria-current for the task list, aria-checked for model radio rows). */
+export function HitOverlay({ role = 'button', label, aria, onActivate }) {
+  return (
+    <div className="stt-hit" role={role} tabIndex={0} aria-label={label} {...aria}
+      onClick={onActivate} onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onActivate(); } }} />
+  );
+}
+
 export function Button({ variant = 'default', size = 'md', icon, children, className, ...rest }) {
   return (
     <button type="button" className={cx('stt-btn', variant !== 'default' && `is-${variant}`, size !== 'md' && `is-${size}`, className)} {...rest}>
@@ -242,11 +252,23 @@ export function Select({ value, onChange, options, className, ariaLabel, disable
   );
 }
 
-export function NumberInput({ value, onChange, min, max, step, placeholder, className }) {
+export function NumberInput({ value, onChange, min, max, step, placeholder, className, ariaLabel }) {
   return (
-    <input type="number" inputMode={step && step < 1 ? 'decimal' : 'numeric'} className={cx('stt-input', 'is-num', className)} value={value ?? ''} min={min} max={max} step={step} placeholder={placeholder}
+    <input type="number" inputMode={step && step < 1 ? 'decimal' : 'numeric'} className={cx('stt-input', 'is-num', className)} value={value ?? ''} min={min} max={max} step={step} placeholder={placeholder} aria-label={ariaLabel}
       onChange={(e) => onChange?.(e.target.value === '' ? undefined : Number(e.target.value))} />
   );
+}
+
+/** Keyboard model for role="tablist" bars: arrows move focus (and activate), Home/End jump. */
+export function onTablistKeyDown(e) {
+  if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight' && e.key !== 'Home' && e.key !== 'End') return;
+  const tabs = [...e.currentTarget.querySelectorAll('[role="tab"]')];
+  const i = tabs.indexOf(document.activeElement);
+  if (i < 0) return;
+  e.preventDefault();
+  const next = e.key === 'Home' ? tabs[0] : e.key === 'End' ? tabs[tabs.length - 1] : tabs[(i + (e.key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length];
+  next.focus();
+  next.click(); // ARIA tabs pattern: focus follows selection
 }
 
 /** Single- or multi-select chip row. `value` is a scalar (single) or an array (multiple). */
@@ -316,11 +338,22 @@ export function Menu({ trigger, items, align = 'end', header }) {
   const [open, setOpen] = useState(false);
   const ref = useDismiss(open, () => setOpen(false));
   const anchor = React.cloneElement(trigger, { onClick: (e) => { e.stopPropagation(); setOpen((o) => !o); }, 'aria-haspopup': 'menu', 'aria-expanded': open });
+  const onMenuKeyDown = (e) => {
+    const all = [...e.currentTarget.querySelectorAll('[role="menuitem"]')];
+    const i = all.indexOf(document.activeElement);
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      const next = i < 0 ? 0 : (i + (e.key === 'ArrowDown' ? 1 : -1) + all.length) % all.length;
+      all[next]?.focus();
+    } else if (e.key === 'Home') { e.preventDefault(); all[0]?.focus(); }
+    else if (e.key === 'End') { e.preventDefault(); all[all.length - 1]?.focus(); }
+    else if (e.key === 'Escape') { e.stopPropagation(); setOpen(false); ref.current?.querySelector('[aria-haspopup="menu"]')?.focus(); }
+  };
   return (
     <div className="stt-menu-wrap" ref={ref}>
       {anchor}
       {open ? (
-        <div className="stt-menu" role="menu" data-align={align}>
+        <div className="stt-menu" role="menu" data-align={align} onKeyDown={onMenuKeyDown}>
           {header ? <div className="stt-menu-head">{header}</div> : null}
           {items.map((it, i) => {
             if (it === '-') return <div key={`sep-${i}`} className="stt-menu-sep" />;
@@ -335,19 +368,39 @@ export function Menu({ trigger, items, align = 'end', header }) {
 }
 
 export function Dialog({ title, onClose, children, foot, width }) {
+  const boxRef = useRef(null);
+  // Callers pass fresh inline lambdas every render; keeping the latest one in a ref lets this
+  // effect run exactly once so focus is never yanked mid-interaction.
+  const onCloseRef = useRef(onClose); onCloseRef.current = onClose;
   useEffect(() => {
-    const onKey = (e) => { if (e.key === 'Escape') { e.stopPropagation(); onClose(); } };
+    const opener = document.activeElement;
+    const box = boxRef.current;
+    box?.focus();
+    const onKey = (e) => {
+      if (e.key === 'Escape') { e.stopPropagation(); onCloseRef.current(); return; }
+      // Focus trap: Tab cycles within the dialog instead of escaping into the panel behind it.
+      if (e.key !== 'Tab') return;
+      const focusables = box?.querySelectorAll('button:not([disabled]),[href],input:not([disabled]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex="-1"])');
+      if (!focusables || focusables.length === 0) { if (box) { e.preventDefault(); box.focus(); } return; }
+      const pos = [...focusables].indexOf(document.activeElement);
+      if (e.shiftKey && pos <= 0) { e.preventDefault(); focusables[focusables.length - 1].focus(); }
+      else if (!e.shiftKey && (pos === -1 || pos === focusables.length - 1)) { e.preventDefault(); focusables[0].focus(); }
+    };
     document.addEventListener('keydown', onKey);
-    return () => document.removeEventListener('keydown', onKey);
-  }, [onClose]);
+    return () => {
+      document.removeEventListener('keydown', onKey);
+      // Hand focus back to the control that opened the dialog, if it still exists.
+      if (opener instanceof HTMLElement && opener.isConnected) opener.focus();
+    };
+  }, []);
   return (
-    <div className="stt-scrim" onPointerDown={(e) => { if (e.target === e.currentTarget) onClose(); }}>
-      <div className="stt-dialog" role="dialog" aria-modal="true" aria-label={typeof title === 'string' ? title : undefined} style={width ? { maxWidth: width } : undefined}>
+    <div className="stt-scrim" onPointerDown={(e) => { if (e.target === e.currentTarget) onCloseRef.current(); }}>
+      <div ref={boxRef} className="stt-dialog" role="dialog" aria-modal="true" tabIndex={-1} aria-label={typeof title === 'string' ? title : undefined} style={width ? { maxWidth: width } : undefined}>
         <div className="stt-dialog-head">
           <div>
             {title ? <h3>{title}</h3> : null}
           </div>
-          <IconButton icon="x" label={t('common.close')} onClick={onClose} />
+          <IconButton icon="x" label={t('common.close')} onClick={() => onCloseRef.current()} />
         </div>
         <div className="stt-dialog-body">{children}</div>
         {foot ? <div className="stt-dialog-foot">{foot}</div> : null}
@@ -392,19 +445,19 @@ export function DiarizationFields({ values, onChange, countHelp, countPlaceholde
     <>
       <Field label={t('settings.field.diarization.threshold')} help={t('settings.help.threshold')}>
         <span className="stt-range-row">
-          <input type="range" className="stt-range" min={0.3} max={0.9} step={0.01} value={threshold}
+          <input type="range" className="stt-range" min={DIARIZATION_RANGES.threshold.min} max={DIARIZATION_RANGES.threshold.max} step={DIARIZATION_RANGES.threshold.step} value={threshold}
             onChange={(e) => onChange('threshold', Number(e.target.value))} aria-label={t('settings.field.diarization.threshold')} />
           <output className="stt-range-value">{threshold.toFixed(2)}</output>
         </span>
       </Field>
       <Field label={t('settings.field.diarization.maxSpeakers')} help={countHelp}>
-        <NumberInput value={values.maxSpeakers} onChange={(v) => onChange('maxSpeakers', v)} min={1} max={50} placeholder={countPlaceholder} />
+        <NumberInput value={values.maxSpeakers} onChange={(v) => onChange('maxSpeakers', v)} min={DIARIZATION_RANGES.maxSpeakers.min} max={DIARIZATION_RANGES.maxSpeakers.max} placeholder={countPlaceholder} ariaLabel={t('settings.field.diarization.maxSpeakers')} />
       </Field>
       <Field label={t('settings.field.diarization.embeddingModel')} help={t('settings.help.embeddingModel')}>
         <Select value={values.embeddingModel ?? 'auto'} onChange={(v) => onChange('embeddingModel', v)} options={EMBEDDING_OPTIONS.map((o) => ({ value: o.value, label: t(o.labelKey) }))} />
       </Field>
       <Field label={t('settings.field.diarization.shortTurnSeconds')} help={t('settings.help.diarization.shortTurnSeconds')}>
-        <NumberInput value={values.shortTurnSeconds} onChange={(v) => onChange('shortTurnSeconds', v)} min={0} max={5} step={0.1} placeholder={DEFAULT_DIARIZATION.shortTurnSeconds} />
+        <NumberInput value={values.shortTurnSeconds} onChange={(v) => onChange('shortTurnSeconds', v)} min={DIARIZATION_RANGES.shortTurnSeconds.min} max={DIARIZATION_RANGES.shortTurnSeconds.max} step={DIARIZATION_RANGES.shortTurnSeconds.step} placeholder={DEFAULT_DIARIZATION.shortTurnSeconds} />
       </Field>
     </>
   );

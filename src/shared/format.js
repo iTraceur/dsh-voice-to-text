@@ -7,13 +7,15 @@
  */
 export function formatClock(seconds, ms = false) {
   const total = Math.max(0, Number.isFinite(seconds) ? seconds : 0);
-  const whole = Math.floor(total);
+  // Round once in milliseconds first, so 1.9995 s shows as 2.000 instead of losing the carry.
+  const totalMs = Math.round(total * 1000);
+  const whole = Math.floor(totalMs / 1000);
   const h = Math.floor(whole / 3600);
   const m = Math.floor((whole % 3600) / 60);
   const s = whole % 60;
   const base = `${pad2(h)}:${pad2(m)}:${pad2(s)}`;
   if (!ms) return base;
-  return `${base}.${String(Math.round((total - whole) * 1000) % 1000).padStart(3, '0')}`;
+  return `${base}.${String(totalMs % 1000).padStart(3, '0')}`;
 }
 
 /** @param {number} seconds */

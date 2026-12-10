@@ -7,6 +7,7 @@
  */
 
 import { charTimeMap } from './align.js';
+import { normalizeProvider } from './constants.js';
 import { displayWidth, formatClock, formatSrtTime } from './format.js';
 import { speakerDisplayName } from './transcript.js';
 
@@ -24,7 +25,8 @@ export function renderMarkdown(t, options = {}) {
   const lines = [];
   lines.push(`# 逐字稿：${t.input.name}`, '');
   lines.push(`- 时长：${formatClock(t.input.durationSeconds)}`);
-  lines.push(`- 引擎：${options.engineLabel ?? `${t.engine.provider}（${t.engine.model}）`}`);
+  // Legacy transcripts may carry the pre-rename provider id "local" — show the current one.
+  lines.push(`- 引擎：${options.engineLabel ?? `${normalizeProvider(t.engine.provider)}（${t.engine.model}）`}`);
   if (t.engine.diarization) lines.push(`- 说话人分离：${options.diarizationLabel ?? t.engine.diarization}`);
   if (t.speakers.length > 1) {
     lines.push(`- 说话人：${t.speakers.map((s) => (s.name ? `${s.label}（${s.name}）` : s.label)).join('、')}`);
@@ -73,7 +75,9 @@ export function renderSrt(t, options = {}) {
   const cues = [];
   for (const seg of t.segments) {
     const name = speakerDisplayName(t, seg.speaker);
-    const label = prefix === '' ? '' : prefix.replace('name', name).replace('[name]', `[${name}]`);
+    // Replace each template exactly once: substituting `name` first would corrupt an `[name]`
+    // placeholder and double the speaker name.
+    const label = prefix === '' ? '' : prefix.includes('[name]') ? prefix.replaceAll('[name]', `[${name}]`) : prefix.replaceAll('name', name);
     for (const cue of splitCues(seg, { maxSeconds, maxLineChars })) {
       cues.push({ ...cue, text: `${label}${cue.text}` });
     }
@@ -95,6 +99,7 @@ export function splitCues(seg, limits) {
   if (displayWidth(text) <= budget && duration <= maxSeconds + 0.01) return [{ start: seg.start, end: seg.end, text }];
   const clauses = splitClauses(text);
   const timed = clauses.map((c) => ({ ...c, ...clauseTime(seg, c.from, c.to) }));
+  const chars = [...seg.text];
   /** @type {{ start: number, end: number, text: string }[]} */
   const cues = [];
   let current = /** @type {{ start: number, end: number, text: string }|undefined} */ undefined;
@@ -105,7 +110,9 @@ export function splitCues(seg, limits) {
       continue;
     }
     if (!current) { current = { ...c }; continue; }
-    const merged = { start: current.start, end: c.end, text: `${current.text}${c.text}` };
+    // Clause texts are trimmed: re-insert the space the source had at the junction (e.g. "Hello," + "world").
+    const sep = /\s/.test(chars[c.from] ?? '') ? ' ' : '';
+    const merged = { start: current.start, end: c.end, text: `${current.text}${sep}${c.text}` };
     if (displayWidth(merged.text) <= budget && merged.end - merged.start <= maxSeconds + 0.01) current = merged;
     else { cues.push(current); current = { ...c }; }
   }

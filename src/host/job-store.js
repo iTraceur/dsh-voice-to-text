@@ -54,10 +54,23 @@ export class JobStore {
       if (!entry.isDirectory() || !ID_RE.test(entry.name)) continue;
       try {
         const record = JSON.parse(await readFile(this.file(entry.name, 'job.json'), 'utf8'));
+        if (record.provider === 'local') record.provider = 'whisper'; // legacy provider id
         if (ACTIVE_STATES.includes(record.state)) {
-          record.state = 'failed';
-          record.error = { code: 'job/interrupted', message: 'the Host was restarted while the job was running' };
-          record.progress = { phase: 'failed' };
+          if (record.rediarizing) {
+            // The interrupted run was an optional speaker re-split on an already-finished job:
+            // the previous transcript is intact, so restore done and surface the interruption
+            // through lastDiarizeError instead of throwing the job back to failed.
+            record.state = 'done';
+            record.cancelRequested = false;
+            record.error = null;
+            record.lastDiarizeError = { code: 'job/interrupted', message: 'the Host was restarted during the re-split; the previous speaker split is unchanged' };
+            record.progress = { phase: 'done', percent: 100 };
+          } else {
+            record.state = 'failed';
+            record.error = { code: 'job/interrupted', message: 'the Host was restarted while the job was running' };
+            record.progress = { phase: 'failed' };
+          }
+          record.rediarizing = false;
           record.updatedAt = new Date().toISOString();
           await this.write(record);
           interrupted += 1;
@@ -95,25 +108,31 @@ export class JobStore {
   }
 
   /**
+   * Queue `run` on the job's per-job write chain so concurrent mutations (progress updates,
+   * removal) of one job never interleave. @param {string} id @param {() => Promise<any>} run
+   */
+  enqueueWrite(id, run) {
+    const next = (this.locks.get(id) ?? Promise.resolve()).then(run, run);
+    const tracked = next.then(() => {}, () => {});
+    this.locks.set(id, tracked);
+    tracked.then(() => { if (this.locks.get(id) === tracked) this.locks.delete(id); });
+    return next;
+  }
+
+  /**
    * Read-modify-write, serialised per job so concurrent progress updates never lose each other.
    * @param {string} id
    * @param {(record: any) => any} mutate receives a shallow copy and returns the next record
    */
   update(id, mutate) {
-    const run = async () => {
+    return this.enqueueWrite(id, async () => {
       const current = await this.get(id);
       if (!current) throw new SttError('job/not-found', `job not found: ${id}`);
       const next = { ...mutate({ ...current }), id, createdAt: current.createdAt, updatedAt: new Date().toISOString() };
       this.cache.set(id, next);
       await this.write(next);
       return next;
-    };
-    const prior = this.locks.get(id) ?? Promise.resolve();
-    const next = prior.then(run, run);
-    const tracked = next.then(() => {}, () => {});
-    this.locks.set(id, tracked);
-    tracked.then(() => { if (this.locks.get(id) === tracked) this.locks.delete(id); });
-    return next;
+    });
   }
 
   /** @param {any} record */
@@ -133,10 +152,16 @@ export class JobStore {
     return { jobs: matched.slice(offset, offset + (filter.limit ?? matched.length)), total: matched.length };
   }
 
-  /** @param {string} id */
-  async remove(id) {
-    this.cache.delete(id);
-    await rm(this.dir(id), { recursive: true, force: true });
+  /**
+   * Delete a job's record and files through the same per-job write chain as `update`, so an
+   * in-flight update can never re-create `job.json` after the removal (ghost job).
+   * @param {string} id
+   */
+  remove(id) {
+    return this.enqueueWrite(id, async () => {
+      this.cache.delete(id);
+      await rm(this.dir(id), { recursive: true, force: true });
+    });
   }
 
   /** @param {string} id */

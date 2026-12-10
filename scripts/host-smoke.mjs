@@ -10,7 +10,7 @@ import { API_PREFIX } from '../src/shared/constants.js';
 
 const dataRoot = process.argv[2] ?? '/tmp/dsh-voice-to-text-host';
 const whisperModel = process.argv[3] ?? 'tiny';
-const providerId = process.argv[4] ?? 'local';
+const providerId = process.argv[4] ?? 'whisper';
 const audio = process.argv[5] ?? '/tmp/dsh-voice-to-text-test/dialogue.wav';
 
 const routes = [];
@@ -76,7 +76,7 @@ console.log('env'); {
   const models = await json(await fetch(`${base}/models`));
   check(Array.isArray(models.models) && models.models.length > 0, `models listed: ${models.models?.length}`);
   const providers = await json(await fetch(`${base}/providers`));
-  check(providers.providers?.some((p) => p.id === 'local'), `providers: ${providers.providers?.map((p) => p.id).join(',')}`);
+  check(providers.providers?.some((p) => p.id === 'whisper'), `providers: ${providers.providers?.map((p) => p.id).join(',')}`);
   const cfg = await json(await fetch(`${base}/config`));
   check(cfg.config?.defaultProvider === providerId, 'config readable');
 }
@@ -93,6 +93,8 @@ console.log('upload + submit'); {
 
 console.log('wait'); {
   const started = Date.now(); let last = '';
+  if (!jobId) { console.error('\nSTOP: no job id from submit'); server.close(); process.exit(1); }
+  const deadline = started + 15 * 60_000; // fail instead of polling forever when the host wedges
   for (;;) {
     const { job } = await json(await fetch(`${base}/jobs/${jobId}`));
     const line = `${job.state} ${Math.round(job.progress?.percent ?? 0)}% ${job.progress?.file ?? ''} ${job.progress?.unitTotal ? `${job.progress.unit}/${job.progress.unitTotal}` : ''}`;
@@ -103,6 +105,7 @@ console.log('wait'); {
       if (job.state !== 'done') { console.log('\nSTOP: job did not finish'); server.close(); process.exit(1); }
       break;
     }
+    if (Date.now() > deadline) { console.error(`\nSTOP: job still ${job.state} after 15m`); server.close(); process.exit(1); }
     await new Promise((r) => setTimeout(r, 1000));
   }
 }
@@ -129,8 +132,13 @@ console.log('speakers'); {
   check(after.transcript.speakers[0].name === '张三', 'rename visible in transcript.json');
   const md = await (await fetch(`${base}/jobs/${jobId}/download?format=md`)).text();
   check(md.includes('张三'), 'rename in markdown');
+  // 202 fire-and-forget: the POST acks immediately; poll the job until the re-split settles.
   const re = await json(await fetch(`${base}/jobs/${jobId}/rediarize`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ numSpeakers: 2 }) }));
-  check(re.job?.state === 'done', `rediarize → ${re.job?.state} speakers=${re.job?.result?.speakers}`);
+  check(re.started === true && re.job === undefined, `rediarize acked 202 (${JSON.stringify(re)})`);
+  let reJob = null;
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  for (let i = 0; i < 120 && reJob?.state !== 'done' && reJob?.state !== 'failed'; i += 1) { await sleep(1000); reJob = (await (await fetch(`${base}/jobs/${jobId}`)).json()).job; }
+  check(reJob?.state === 'done', `rediarize → ${reJob?.state} speakers=${reJob?.result?.speakers}`);
 }
 
 console.log('tools'); {
