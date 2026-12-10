@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// 生成 Release 说明:Install/Update + What's New(按 commit 类型分组)+ Commits。
+// 生成 Release 说明:Install/Update + What's New(仅用户可感知变更)+ Commits。
 // 用法: node scripts/release-notes.mjs <tag> [out-file]
 // 依赖: git(当前 checkout 需含完整历史)
 
@@ -24,7 +24,7 @@ try {
 } catch { /* 首个 tag */ }
 const range = prev ? `${prev}..${tag}` : `${tag}`;
 
-const lines = git(['log', '--no-merges', '--date=short', '--pretty=%h%x09%s', range])
+const all = git(['log', '--no-merges', '--date=short', '--pretty=%h%x09%s', range])
   .split('\n')
   .filter(Boolean)
   .map((l) => {
@@ -32,32 +32,24 @@ const lines = git(['log', '--no-merges', '--date=short', '--pretty=%h%x09%s', ra
     return { sha, subject };
   });
 
-// 解析 conventional commit: type(scope)!: subject
+// 过滤发版动作本身的提交(chore(release): x.y.z / release vX.Y.Z),不上任何区块。
+const isReleaseCommit = (s) => /^(chore(\([^)]*\))?\s*[:：]\s*)?release\b/i.test(s) || /^chore\((release|version)\)/i.test(s);
+const lines = all.filter(({ subject }) => !isReleaseCommit(subject));
+
+// What's New 只放用户可感知的变更;chore/ci/test 只进 Commits。
 const TYPES = {
   feat: { title: 'New', rank: 0 },
   fix: { title: 'Fixes', rank: 1 },
-  perf: { title: 'Performance', rank: 2 },
-  refactor: { title: 'Changes', rank: 3 },
-  change: { title: 'Changes', rank: 3 },
-  docs: { title: 'Documentation', rank: 4 },
-  chore: { title: 'Maintenance', rank: 5 },
-  test: { title: 'Maintenance', rank: 5 },
-  ci: { title: 'Maintenance', rank: 5 },
+  perf: { title: 'Changes', rank: 2 },
+  refactor: { title: 'Changes', rank: 2 },
+  change: { title: 'Changes', rank: 2 },
 };
 const groups = new Map();
-const commits = [];
 for (const { sha, subject } of lines) {
-  commits.push({ sha, subject });
   const m = /^(\w+)(?:\([^)]*\))?(!)?:\s*(.+)$/.exec(subject);
-  if (!m) {
-    const g = groups.get('other') ?? { title: 'Other', rank: 6, items: [] };
-    g.items.push(`- ${subject} (${sha})`);
-    groups.set('other', g);
-    continue;
-  }
-  const [, rawType, bang, desc] = m;
-  const type = TYPES[rawType] ? rawType : 'other';
-  const g = groups.get(type) ?? { ...TYPES[type] ?? { title: 'Other', rank: 6 }, items: [] };
+  if (!m || !TYPES[m[1]]) continue; // 无前缀或杂务类不进 What's New
+  const [, type, bang, desc] = m;
+  const g = groups.get(type) ?? { ...TYPES[type], items: [] };
   g.items.push(`- ${bang ? '**' : ''}${desc}${bang ? '**（含破坏性变更）**' : ''} (${sha})`);
   groups.set(type, g);
 }
@@ -82,7 +74,12 @@ if (groups.size) {
   }
 }
 
-parts.push(`**Full changelog**: ${prev || '初版'}…${tag} · ${commits.length} commit${commits.length > 1 ? 's' : ''}\n`);
+if (lines.length) {
+  parts.push('## Commits\n');
+  parts.push(lines.map(({ sha, subject }) => `- ${subject} (${sha})`).join('\n') + '\n');
+}
+
+parts.push(`**Full changelog**: ${prev || '初版'}…${tag} · ${lines.length} commit${lines.length > 1 ? 's' : ''}\n`);
 
 const notes = parts.join('\n');
 if (out) {
