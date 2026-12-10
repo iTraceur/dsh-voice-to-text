@@ -66,11 +66,11 @@ const parts = [];
 parts.push('## Install / Update\n');
 parts.push(`Install the \`${name}\` plugin on [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) with released [NPM package](https://www.npmjs.com/package/${name}):\n`);
 parts.push('```sh');
-parts.push(`dsh plugin add ${name}@latest`);
+parts.push(`dsh plugin --profile web add ${name}@latest`);
 parts.push('```\n');
-parts.push(`Update the \`${name}\` plugin:\n`);
+parts.push(`Update the \`${name}\` plugin (按你的 profile 名替换 \`web\`):\n`);
 parts.push('```sh');
-parts.push(`dsh plugin update ${name}@latest`);
+parts.push(`dsh plugin --profile web update ${name}@latest`);
 parts.push('```\n');
 
 if (groups.size) {
