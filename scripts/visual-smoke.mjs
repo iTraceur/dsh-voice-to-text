@@ -182,19 +182,21 @@ for (const dark of [false, true]) {
   await page.locator('.stt-st-tab', { hasText: '语音模型' }).click();
   await shot(page, `settings-engines-${theme}`);
   const pickEngine = (name) => page.evaluate((n) => [...document.querySelectorAll('.stt-picker')].find((b) => b.textContent.includes(n))?.click(), name);
-  const switchGroup = (label) => page.evaluate((t) => [...document.querySelectorAll('.stt-link')].find((b) => b.textContent.includes(t))?.click(), label);
+  // Group tabs are .stt-tab buttons labelled 本地引擎 / 云端引擎 (exact text; the main tabs
+  // 首页/任务/设置 use .stt-tab too, but no main tab shares these two labels).
+  const switchGroup = (label) => page.evaluate((t) => [...document.querySelectorAll('.stt-tab')].find((b) => b.textContent.trim() === t)?.click(), label);
   if (!dark) {
     await pickEngine('Whisper');
     await shot(page, 'settings-engines-whisper-light');
   }
-  await switchGroup('切换到云端引擎');
+  await switchGroup('云端引擎');
   await page.waitForTimeout(300);
   await pickEngine('阿里云百炼');
   await shot(page, `settings-engines-cloud-${theme}`);
   if (!dark) {
     await pickEngine('火山引擎');
     await shot(page, 'settings-engines-volcengine-light');
-    await switchGroup('切换到本地引擎');
+    await switchGroup('本地引擎');
     await page.waitForTimeout(300);
   }
   await page.evaluate(() => document.querySelectorAll('.stt-st-tab')[1].click());

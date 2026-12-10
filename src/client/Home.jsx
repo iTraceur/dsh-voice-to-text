@@ -208,14 +208,16 @@ function Composer({ draft, setDraft, providers, config, env, uploading, onPickFi
             ) : <Field label={t('option.language')}><span className="stt-static">{t('home.paraLanguage')}</span></Field> }
             {!noDiar ? (
               <div className="stt-opt-pair">
-                <Field label={t('option.speakers')} help={t('option.speakers.help')}><NumberInput value={draft.speakers} onChange={(v) => setDraft((d) => ({ ...d, speakers: v }))} min={1} max={50} placeholder={t('option.speakers.auto')} /></Field>
                 <Field label={t('option.diarization')} help={t('option.diarization.help')} className="stt-field-compact"><Toggle on={draft.diarization} onChange={(v) => setDraft((d) => ({ ...d, diarization: v }))} /></Field>
+                {draft.diarization ? <Field label={t('option.speakers')} help={t('option.speakers.help')}><NumberInput value={draft.speakers} onChange={(v) => setDraft((d) => ({ ...d, speakers: v }))} min={1} max={50} placeholder={t('option.speakers.auto')} /></Field> : null}
               </div>
             ) : null}
             <Field label={t('option.formats')} className="is-wide"><Chips multiple value={draft.formats} onChange={(v) => setDraft((d) => ({ ...d, formats: v.length ? v : ['md'] }))} options={OUTPUT_FORMATS.map((f) => ({ value: f, label: t(`format.${f}.label`) }))} ariaLabel={t('option.formats')} size="sm" /></Field>
           </div>
           {isPara ? (
-            <input className="stt-input" value={draft.hotwords ?? ''} placeholder={t('option.hotwords.placeholder')} aria-label={t('option.hotwords')} onChange={(e) => setDraft((d) => ({ ...d, hotwords: e.target.value }))} />
+            <Field label={t('option.hotwords')} help={t('option.hotwords.help')} className="is-wide">
+              <input className="stt-input" value={draft.hotwords ?? ''} placeholder={t('option.hotwords.placeholder')} aria-label={t('option.hotwords')} onChange={(e) => setDraft((d) => ({ ...d, hotwords: e.target.value }))} />
+            </Field>
           ) : null}
         </div>
       </div>

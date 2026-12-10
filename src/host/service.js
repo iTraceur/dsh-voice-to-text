@@ -252,7 +252,7 @@ export class SttService {
     if (!job.result) throw new SttError('job/not-found', 'the job has no transcript yet');
     const text = await readFile(join(this.store.dir(id), `transcript.${format}`), 'utf8').catch(() => undefined);
     if (text !== undefined) return text;
-    return render(format, await this.parsedTranscript(id), this.pipeline.renderOptions(format));
+    return render(format, await this.parsedTranscript(id), this.pipeline.renderOptions());
   }
 
   /** @param {string} id */

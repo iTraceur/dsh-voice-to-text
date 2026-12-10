@@ -323,7 +323,7 @@ export class Pipeline {
     /** @type {{ format: string, path: string }[]} */
     const outputs = [];
     for (const format of formats) {
-      const text = render(format, transcript, this.renderOptions(format));
+      const text = render(format, transcript, this.renderOptions());
       const target = await uniqueTarget(join(outDir, `${base}.${format}`));
       await writeAtomic(target, text);
       await writeAtomic(join(jobDir, `transcript.${format}`), text);
@@ -343,12 +343,10 @@ export class Pipeline {
     };
   }
 
-  /** @param {string} format */
-  renderOptions(format) {
+  /** Options for every renderer; each render() branch picks only the keys it knows. */
+  renderOptions() {
     const o = this.config.output;
-    if (format === 'md') return { timestamps: o.timestamps, generatedAt: new Date().toISOString() };
-    if (format === 'srt') return { speakerPrefix: o.srtSpeakerPrefix };
-    return {};
+    return { timestamps: o.timestamps, speakerPrefix: o.srtSpeakerPrefix, generatedAt: new Date().toISOString() };
   }
 
   /** Remove the decoded WAV unless it is kept for re-diarisation. @param {any} job @param {boolean} success */
@@ -454,7 +452,7 @@ export class Pipeline {
   async persist(job, transcript) {
     await writeAtomic(this.store.file(job.id, 'transcript.json'), JSON.stringify(transcript, null, 2));
     for (const f of job.result?.outputs ?? []) {
-      const text = render(f.format, transcript, this.renderOptions(f.format));
+      const text = render(f.format, transcript, this.renderOptions());
       await writeAtomic(f.path, text).catch(() => {});
       await writeAtomic(this.store.file(job.id, `transcript.${f.format}`), text);
     }

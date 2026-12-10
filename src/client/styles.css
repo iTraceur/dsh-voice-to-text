@@ -993,8 +993,7 @@ body[data-ds-dark-theme] .stt-root {
 .stt-ext-link:hover { border-color: var(--dh-ink-4); color: var(--dh-ink); }
 
 .stt-tile-ico { display: grid; flex: none; place-items: center; width: 28px; height: 28px; border-radius: 8px; background: var(--dh-hover); color: var(--dh-ink-2); }
-.stt-tile.is-ok .stt-tile-ico, .stt-model.is-installed .stt-tile-ico { background: color-mix(in srgb, var(--dh-ok) 14%, transparent); color: var(--dh-ok); }
-.stt-tile.is-bad .stt-tile-ico { background: var(--dh-bad-soft); color: var(--dh-bad); }
+.stt-model.is-installed .stt-tile-ico { background: color-mix(in srgb, var(--dh-ok) 14%, transparent); color: var(--dh-ok); }
 .stt-card-test { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; font-weight: 500; color: var(--dh-ink-2); }
 .stt-card-test.is-ok { color: var(--dh-ok); }
 .stt-card-test.is-bad { color: var(--dh-bad); }

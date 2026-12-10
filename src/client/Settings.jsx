@@ -3,7 +3,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from './api.js';
 import { t } from './i18n.js';
-import { CLOUD_PROVIDERS, OUTPUT_FORMATS, PROVIDER_MODEL_PRESETS, SECRET_SCOPES, providerModelListSupported } from '../shared/index.js';
+import { CLOUD_PROVIDERS, OUTPUT_FORMATS, PROVIDER_MODEL_PRESETS, SECRET_SCOPES, defaultSpeakerLabel, diffConfig, providerModelListSupported, set } from '../shared/index.js';
 import { EMBEDDING_OPTIONS, MODEL_CATALOG, entrySize } from '../shared/models.js';
 import {
   Button, Callout, Chips, DiarizationFields, Field, HitOverlay, Icon, Kbd, Meter, ModelField, NumberInput, PathField, Pill, SectionLabel, SecretField, Select, Spinner, SwitchRow, Toggle, bytes, cx, onTablistKeyDown,
@@ -55,26 +55,6 @@ const CLOUD_ORDER = ['dashscope', 'xfyun', 'volcengine', 'openai'];
 const ENGINE_MODELS = { local: ['vad'], paraformer: ['paraformer', 'punctuation', 'vad'] };
 const has = (key) => t(key) !== key;
 
-const get = (obj, path) => path.split('.').reduce((o, k) => (o == null ? undefined : o[k]), obj);
-const set = (obj, path, value) => {
-  const keys = path.split('.'); const last = keys.pop(); let o = obj;
-  for (const k of keys) { if (!o[k] || typeof o[k] !== 'object') o[k] = {}; o = o[k]; }
-  if (value === undefined || value === '') delete o[last]; else o[last] = value;
-};
-
-/** Nested diff between the saved config and the draft (only changed leaves are sent). */
-export function diffConfig(base, draft) {
-  const out = {};
-  const walk = (b, d, target) => {
-    for (const [k, v] of Object.entries(d ?? {})) {
-      const bv = b?.[k];
-      if (v && typeof v === 'object' && !Array.isArray(v)) { const sub = {}; walk(bv, v, sub); if (Object.keys(sub).length) target[k] = sub; }
-      else if (JSON.stringify(v) !== JSON.stringify(bv)) target[k] = v;
-    }
-  };
-  walk(base, draft, out);
-  return out;
-}
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 function messageOf(e) {
@@ -131,12 +111,39 @@ function HotwordsArea({ value, onChange }) {
     onFocus={() => { focused.current = true; }} onBlur={() => { focused.current = false; commit(); }} onChange={(e) => setText(e.target.value)} />;
 }
 
-function StatusTile({ kind, icon, label, value, title }) {
+/** SRT speaker prefix: preset select for the common shapes, free-text only behind「自定义」—
+ * a bare input invites accidental "name" substrings that get substituted with the speaker.
+ * The custom draft is local state (null = a preset is selected): picking「自定义」shows a draft
+ * input and only typing commits a value, otherwise the seed would itself match a preset and
+ * bounce the selection back. Labels show the real output bytes via defaultSpeakerLabel. */
+function SrtSpeakerPrefixField({ value, onChange }) {
+  const speaker = defaultSpeakerLabel('spk_0');
+  const presets = [
+    { value: '', label: t('settings.srtPrefix.none') },
+    { value: 'name: ', label: `name: → ${speaker}: ` },
+    { value: '[name] ', label: `[name] → [${speaker}] ` },
+  ];
+  const stored = value ?? 'name: ';
+  const isPreset = presets.some((p) => p.value === stored);
+  const lastEmitted = useRef(stored);
+  const [text, setText] = useState(() => (isPreset ? null : stored));
+  // Resync only on external changes (config reload/poller), not on our own emissions.
+  useEffect(() => { if (stored !== lastEmitted.current) { lastEmitted.current = stored; setText(isPreset ? null : stored); } }, [stored, isPreset]);
+  // `|| !isPreset` covers the one-frame lag after an external change (stored already new, text still old).
+  const showCustom = text !== null || !isPreset;
+  const emit = (v) => { lastEmitted.current = v; onChange(v); };
+  const pick = (v) => {
+    if (v === '__custom__') { setText(''); return; }
+    setText(null); emit(v);
+  };
   return (
-    <div className={cx('stt-tile', `is-${kind}`)} title={title}>
-      <span className="stt-tile-ico"><Icon name={icon} size={16} /></span>
-      <div className="stt-tile-main"><span className="stt-tile-label">{label}</span><span className="stt-tile-value">{value}</span></div>
-    </div>
+    <Field label={t('settings.field.output.srtSpeakerPrefix')} help={t('settings.help.srtSpeakerPrefix')}>
+      <div className="stt-inline">
+        <Select value={showCustom ? '__custom__' : stored} onChange={pick}
+          options={[...presets, { value: '__custom__', label: t('settings.srtPrefix.custom') }]} ariaLabel={t('settings.field.output.srtSpeakerPrefix')} />
+        {showCustom ? <input className="stt-input is-mono" type="text" spellCheck={false} value={text ?? stored} placeholder="name: " onChange={(e) => { const v = e.target.value; if (v === '') { setText(null); emit(''); return; } setText(v); emit(v); }} /> : null}
+      </div>
+    </Field>
   );
 }
 
@@ -281,7 +288,7 @@ export function Settings({ section, onSection, onClose, env, config, providers =
   const dirty = dirtySections.size > 0;
   const dirtyNames = SECTION_GROUPS.flatMap(([, ids]) => ids).filter((id) => dirtySections.has(id)).map((id) => t(`st.${id}`));
 
-  const change = (path, value) => setDraft((prev) => { const n = structuredClone(prev); set(n, path, value); return n; });
+  const change = (path, value, keepEmpty) => setDraft((prev) => { const n = structuredClone(prev); set(n, path, value, keepEmpty); return n; });
   const onType = (scope, name, value) => setTyped((x) => ({ ...x, [scope]: { ...(x[scope] ?? {}), [name]: value } }));
   const applyPreset = (value) => {
     const p = STORAGE_PRESETS.find((x) => x.value === value);
@@ -609,7 +616,7 @@ export function Settings({ section, onSection, onClose, env, config, providers =
         </Field>
         <Field label={t('settings.field.output.dir')} help={t('settings.help.outputDir')} wide><PathField ariaLabel={t('settings.field.output.dir')} value={d.output?.dir} placeholder={env?.outputsDir ?? ''} onChange={(v) => change('output.dir', v)} /></Field>
         <SwitchRow label={t('settings.field.output.timestamps')} help={t('settings.help.timestamps')} on={(d.output?.timestamps ?? 'segment') === 'segment'} onChange={(v) => change('output.timestamps', v ? 'segment' : 'none')} />
-        <Field label={t('settings.field.output.srtSpeakerPrefix')} help={t('settings.help.srtSpeakerPrefix')}><input className="stt-input is-mono" type="text" spellCheck={false} aria-label={t('settings.field.output.srtSpeakerPrefix')} value={d.output?.srtSpeakerPrefix ?? ''} placeholder="name: " onChange={(e) => change('output.srtSpeakerPrefix', e.target.value)} /></Field>
+        <SrtSpeakerPrefixField value={d.output?.srtSpeakerPrefix} onChange={(v) => change('output.srtSpeakerPrefix', v, true)} />
       </>
     );
   } else if (current === 'storage') {

@@ -49,9 +49,10 @@ export function renderMarkdown(t, options = {}) {
   return lines.join('\n');
 }
 
-/** @param {Transcript} t */
-export function renderTxt(t) {
-  return t.segments.map((seg) => `[${formatClock(seg.start)}] ${speakerDisplayName(t, seg.speaker)}: ${seg.text}`).join('\n') + '\n';
+/** @param {Transcript} t @param {{ timestamps?: 'segment' | 'none' }} [options] */
+export function renderTxt(t, options = {}) {
+  const timestamps = options.timestamps ?? 'segment';
+  return t.segments.map((seg) => `${timestamps === 'none' ? '' : `[${formatClock(seg.start)}] `}${speakerDisplayName(t, seg.speaker)}: ${seg.text}`).join('\n') + '\n';
 }
 
 /** @param {Transcript} t */
@@ -199,7 +200,7 @@ export function render(format, t, options = {}) {
   switch (format) {
     case 'md': return renderMarkdown(t, options);
     case 'srt': return renderSrt(t, options);
-    case 'txt': return renderTxt(t);
+    case 'txt': return renderTxt(t, options);
     case 'json': return renderJson(t);
     default: throw new Error(`unknown transcript format: ${format}`);
   }

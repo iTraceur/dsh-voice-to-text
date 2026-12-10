@@ -8,13 +8,13 @@
 
 dsh-voice-to-text 是一个 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 插件。拖入一个音频/视频文件，选一个识别引擎，得到一份可校对、可跳播、可导出的逐字稿；也可以让 Agent 直接用 `transcribe_audio` 处理本地路径或下载链接。所有本地识别都在你的电脑上完成，音频不出机器。
 
-| 首页 · 转写编排 | 阅读器 · 逐句跟读 |
+| 首页 · 转写编排 | 任务进度 · 阶段卡 |
 | --- | --- |
-| ![首页：拖入文件、选引擎、开始转写](https://raw.githubusercontent.com/iTraceur/dsh-voice-to-text/main/assets/home-light.png) | ![阅读器：播放器与说话人着色的逐句文本](https://raw.githubusercontent.com/iTraceur/dsh-voice-to-text/main/assets/reader-playing.png) |
-| **任务进度 · 阶段卡** | **设置 · 语音模型** |
-| ![进行中：探测到导出的阶段进度](https://raw.githubusercontent.com/iTraceur/dsh-voice-to-text/main/assets/progress-light.png) | ![设置：模型清单与就地下载](https://raw.githubusercontent.com/iTraceur/dsh-voice-to-text/main/assets/settings-engines-light.png) |
-| **暗色主题 · 首页** | **设置 · 云端引擎凭据** |
-| ![暗色主题下的首页](https://raw.githubusercontent.com/iTraceur/dsh-voice-to-text/main/assets/home-dark.png) | ![设置：云端引擎与凭据](https://raw.githubusercontent.com/iTraceur/dsh-voice-to-text/main/assets/settings-engines-cloud-light.png) |
+| ![首页：拖入文件、选引擎、开始转写](https://raw.githubusercontent.com/iTraceur/dsh-voice-to-text/main/assets/home-light.png) | ![进行中：探测到导出的阶段进度](https://raw.githubusercontent.com/iTraceur/dsh-voice-to-text/main/assets/progress-light.png) |
+| **阅读器 · 逐句跟读** | **设置 · 语音本地模型** |
+| ![阅读器：播放器与说话人着色的逐句文本](https://raw.githubusercontent.com/iTraceur/dsh-voice-to-text/main/assets/reader-playing.png) | ![设置：模型清单与就地下载](https://raw.githubusercontent.com/iTraceur/dsh-voice-to-text/main/assets/settings-engines-light.png) |
+| **设置 · 语音云端模型** | **暗色主题 · 首页** |
+| ![设置：云端引擎与凭据](https://raw.githubusercontent.com/iTraceur/dsh-voice-to-text/main/assets/settings-engines-cloud-light.png) | ![暗色主题下的首页](https://raw.githubusercontent.com/iTraceur/dsh-voice-to-text/main/assets/home-dark.png) |
 
 界面跟随 DSH 主题令牌（`--dsw-*` / `--ds-*`），自动适配明暗；只用宿主字体，不引入外部资源。
 

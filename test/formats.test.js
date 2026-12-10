@@ -47,6 +47,20 @@ test('renderSrt applies the speaker prefix exactly once in both template styles'
   assert.ok(!plain.includes('说话人 1: 说话人 1'));
 });
 
+test('renderTxt honors the timestamps switch', () => {
+  const t = mini();
+  assert.match(render('txt', t), /^\[00:00:00\] 说话人 1: /m);
+  const plain = render('txt', t, { timestamps: 'none' });
+  assert.ok(!plain.includes('['));
+  assert.ok(plain.includes('说话人 1: 你好世界'));
+});
+
+test('renderSrt honors an empty speaker prefix (no speaker label)', () => {
+  const srt = renderSrt(mini(), { speakerPrefix: '' });
+  assert.ok(srt.includes('\n你好世界\n'));
+  assert.ok(!srt.includes('说话人 1'));
+});
+
 test('render dispatches every supported format with non-empty output', () => {
   const t = mini();
   for (const f of OUTPUT_FORMATS) {
