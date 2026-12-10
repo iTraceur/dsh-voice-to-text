@@ -17,11 +17,13 @@ if (!tag) {
 
 const git = (args) => execFileSync('git', args, { encoding: 'utf8' }).trim();
 
-// 上一个 tag(排除当前),用于圈定提交范围;首个发布则用全部历史。
+// 上一个 tag(排除当前),用于圈定提交范围;首个发布则回退到首个 commit。
 let prev = '';
 try {
   prev = git(['describe', '--tags', '--abbrev=0', `${tag}^`]);
-} catch { /* 首个 tag */ }
+} catch {
+  prev = git(['rev-list', '--max-parents=0', 'HEAD']).split('\n')[0].slice(0, 7);
+}
 const range = prev ? `${prev}..${tag}` : `${tag}`;
 
 const all = git(['log', '--no-merges', '--date=short', '--pretty=%h%x09%s', range])
@@ -36,37 +38,44 @@ const all = git(['log', '--no-merges', '--date=short', '--pretty=%h%x09%s', rang
 const isReleaseCommit = (s) => /^(chore(\([^)]*\))?\s*[:：]\s*)?release\b/i.test(s) || /^chore\((release|version)\)/i.test(s);
 const lines = all.filter(({ subject }) => !isReleaseCommit(subject));
 
-// What's New 只放用户可感知的变更;chore/ci/test 只进 Commits。
+// What's New 分组对齐 deepseek-harness 官方 release note:新增功能/体验优化/问题修复/其他变更。
+// chore/ci/docs/test 归"其他变更";条件组(空组不出现)与官方一致。
 const TYPES = {
-  feat: { title: 'New', rank: 0 },
-  fix: { title: 'Fixes', rank: 1 },
-  perf: { title: 'Changes', rank: 2 },
-  refactor: { title: 'Changes', rank: 2 },
-  change: { title: 'Changes', rank: 2 },
+  feat: { title: '新增功能', rank: 0 },
+  fix: { title: '问题修复', rank: 1 },
+  perf: { title: '体验优化', rank: 2 },
+  refactor: { title: '体验优化', rank: 2 },
+  change: { title: '体验优化', rank: 2 },
+  chore: { title: '其他变更', rank: 3 },
+  ci: { title: '其他变更', rank: 3 },
+  docs: { title: '其他变更', rank: 3 },
+  test: { title: '其他变更', rank: 3 },
+  other: { title: '其他变更', rank: 3 },
 };
 const groups = new Map();
 for (const { sha, subject } of lines) {
   const m = /^(\w+)(?:\([^)]*\))?(!)?:\s*(.+)$/.exec(subject);
-  if (!m || !TYPES[m[1]]) continue; // 无前缀或杂务类不进 What's New
-  const [, type, bang, desc] = m;
+  const type = m ? (TYPES[m[1]] ? m[1] : 'other') : 'other';
   const g = groups.get(type) ?? { ...TYPES[type], items: [] };
-  g.items.push(`- ${bang ? '**' : ''}${desc}${bang ? '**（含破坏性变更）**' : ''} (${sha})`);
+  const desc = m ? m[3] : subject;
+  const bang = m ? m[2] : '';
+  g.items.push(`- ${bang ? `**${desc}**（含破坏性变更）` : desc} (${sha})`);
   groups.set(type, g);
 }
 
 const parts = [];
-parts.push('## Install / Update\n');
-parts.push(`Install the \`${name}\` plugin on [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) with released [NPM package](https://www.npmjs.com/package/${name}):\n`);
+parts.push('## 安装 / 更新\n');
+parts.push(`在 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 上安装 \`${name}\` 插件，使用已发布的 [NPM 包](https://www.npmjs.com/package/${name})：\n`);
 parts.push('```sh');
 parts.push(`dsh plugin --profile web add ${name}@latest`);
 parts.push('```\n');
-parts.push(`Update the \`${name}\` plugin (按你的 profile 名替换 \`web\`):\n`);
+parts.push(`更新 \`${name}\` 插件（按你的 profile 名替换 \`web\`）：\n`);
 parts.push('```sh');
 parts.push(`dsh plugin --profile web update ${name}@latest`);
 parts.push('```\n');
 
 if (groups.size) {
-  parts.push("## What's New\n");
+  parts.push('## 变更内容\n');
   const ordered = [...groups.values()].sort((a, b) => a.rank - b.rank);
   for (const g of ordered) {
     parts.push(`### ${g.title}\n`);
@@ -74,12 +83,7 @@ if (groups.size) {
   }
 }
 
-if (lines.length) {
-  parts.push('## Commits\n');
-  parts.push(lines.map(({ sha, subject }) => `- ${subject} (${sha})`).join('\n') + '\n');
-}
-
-parts.push(`**Full changelog**: ${prev || '初版'}…${tag} · ${lines.length} commit${lines.length > 1 ? 's' : ''}\n`);
+parts.push(`**Full Changelog**: ${prev || '初版'}…${tag} · ${lines.length} commit${lines.length > 1 ? 's' : ''}\n`);
 
 const notes = parts.join('\n');
 if (out) {
