@@ -2,7 +2,7 @@
 
 **把会议、访谈、播客、通话录音变成带说话人分离、带时间戳的逐字稿。**
 
-本地离线识别（Whisper / Paraformer，纯 sherpa-onnx，无需 Python）· 云端 ASR（OpenAI 兼容接口、阿里云百炼、火山引擎、讯飞）· 说话人分离 · 播放器逐句跟读 · md / srt / txt / json 导出 · Agent 工具
+本地离线识别（Whisper / Paraformer / SenseVoice，纯 sherpa-onnx，无需 Python）· 云端 ASR（OpenAI 兼容接口、阿里云百炼、火山引擎、腾讯云、讯飞）· 说话人分离 · 播放器逐句跟读 · md / srt / txt / json 导出 · Agent 工具
 
 [![DeepSeek Harness 0.2.x](https://img.shields.io/badge/DeepSeek%20Harness-0.2.x-111?style=flat-square)](https://github.com/deepseek-ai/deepseek-harness) [![npm](https://img.shields.io/badge/npm-dsh--stt-CB3837?style=flat-square)](https://www.npmjs.com/package/dsh-voice-to-text) [![MIT](https://img.shields.io/badge/License-MIT-111?style=flat-square)](LICENSE)
 
@@ -24,12 +24,14 @@ dsh-voice-to-text 是一个 [DeepSeek Harness](https://github.com/deepseek-ai/de
 | --- | --- | --- |
 | Whisper | 本地 | int8，tiny → large-v3（默认 small），多语言，模型首次使用时自动下载 |
 | Paraformer 中文 | 本地 | 字级时间戳 + CT-Transformer 标点恢复，中文比 Whisper 快 2–3 倍，支持热词 |
+| SenseVoice 多语 | 本地 | 中/英/日/韩/粤语，自带标点与数字规整（ITN），中文准确度接近 Paraformer，支持粤语 |
+| 腾讯云 ASR | 云端 | 录音文件识别：大模型引擎（2.0 / 会议版）+ 通用引擎（每月有免费额度，默认 `16k_zh`），自带说话人分离，URL 输入走对象存储中转 |
 | OpenAI 兼容接口 | 云端 | 任何实现 `/audio/transcriptions` 的服务（gpt-4o-transcribe 等） |
-| 阿里云百炼 | 云端 | DashScope Paraformer / Fun-ASR / Qwen-ASR 录音文件识别 |
-| 火山引擎 | 云端 | 大模型录音文件识别（经对象存储中转提交文件链接） |
-| 讯飞长语音 | 云端 | 长语音转写 |
+| 阿里云百炼 | 云端 | DashScope Paraformer / Fun-ASR / Qwen-ASR 录音文件识别；模型下拉支持从厂商获取——填业务空间 ID 后走百炼 MaaS 接口（服务端按语音识别能力筛选、带官方中文名），否则走兼容接口并过滤插件不支持的通道 |
+| 火山引擎 | 云端 | 豆包语音 2.0 大模型录音文件识别：说话人分离、热词、25 语种自动映射（经对象存储中转提交文件链接） |
+| 讯飞录音转写 | 云端 | 大模型录音文件识别：中英 + 方言、角色分离（经对象存储中转提交文件链接） |
 
-说话人分离：云端引擎自带分离优先；本地引擎用 pyannote-segmentation 3.0 + 声纹嵌入（中文 ERes2Net / 英文 TitaNet）聚类，同样纯 sherpa-onnx、无需 Python。可指定人数，也可对已完成的任务只重跑分离。
+说话人分离：云端引擎自带分离优先；本地引擎用 pyannote-segmentation 3.0 + 声纹嵌入（中文 ERes2Net / 英文 TitaNet）聚类，同样纯 sherpa-onnx、无需 Python。识别完成后按**句级声纹**二次纠偏——把跨说话人边界的聚类窗口拆开、边缘句归错人的自动改正，拿不准的句子标「低置信」提示复核。可指定人数，也可对已完成的任务只重跑分离。阅读器里逐句支持手动改判（仅此句 / 从这句起）与句子拆分（一句话混着两人时在句内选点拆开、逐段指定说话人，可撤销合并）。
 
 ## 快速开始
 
@@ -54,15 +56,15 @@ dsh plugin --profile web add dsh-voice-to-text       # 网页版（安装后重�
 
 - **首页**：「继续阅读」最近一份逐字稿、进行中任务条、转写编排区——拖入文件 → 选引擎 → 选项 → 开始。
 - **进行中**：阶段卡（探测 → 解码 → 上传/模型下载 → 分离 → 识别 → 合并 → 导出），可随时取消；失败显示原因、修复提示与重试。
-- **阅读器**：播放器（±5 s、倍速、跟随播放高亮、按说话人着色的时间带）、说话人图例（点击改名、重新分离）、逐句时间码 + 文本——点任意一句跳播，`Space` 播放/暂停，`←`/`→` 切句；导出菜单（md/srt/txt/json）。
+- **阅读器**：播放器（±5 s、倍速、跟随播放高亮、按说话人着色的时间带）、说话人图例（点击改名、重新分离）、逐句时间码 + 文本——点任意一句跳播，`Space` 播放/暂停，`←`/`→` 切句；句子旁的小按钮可改判说话人（仅此句 / 从这句起）或拆分句子（点击字词定位拆点，可撤销）；导出菜单（md/srt/txt/json）。
 
 语言默认自动检测：Whisper 用首个可判定的单元钉住语言并对矛盾结果纠正一次，整段保持同一语言；也可在设置或提交时指定（zh、en、ja…）。
 
 ### 设置
 
-左侧分区导航按 基本 / 识别 / 产物 / 云端 / 其他 分组（基本、语音模型、说话人分离、输出、对象存储中转、高级），底部统一保存（`⌘S`）；导航圆点提示未保存修改或所选云端引擎缺凭据。
+左侧分区导航按 基本 / 识别 / 云端 / 其他 分组（基本、语音模型、说话人分离、对象存储中转、高级），底部统一保存（`⌘S`）；导航圆点提示未保存修改或所选云端引擎缺凭据。
 
-- **语音模型**：只显示当前引擎自己的设置。Whisper 是模型清单（大小、是否已下载、可就地下载）与语言钉住；Paraformer 是热词与默认权重；云端厂商是接口地址、模型、专属项与凭据。模型框可直接填厂商的模型 ID，也可从下拉选常用模型；OpenAI 兼容接口与阿里云百炼支持「从厂商获取模型列表」。每个本地模型都逐个说明用途、何时需要、缺失会怎样。
+- **语音模型**：只显示当前引擎自己的设置。Whisper 是模型清单（大小、是否已下载、可就地下载）与语言钉住；Paraformer 是热词与默认权重；云端厂商是接口地址、模型、专属项与凭据。模型框可直接填厂商的模型 ID，也可从下拉选常用模型（每个常用模型带一句用途说明）；OpenAI 兼容接口与阿里云百炼支持「从厂商获取模型列表」，并自动过滤插件通道不支持的模型（如实时识别通道）。每个本地模型都逐个说明用途、何时需要、缺失会怎样。
 - **对象存储中转**：火山引擎只接受文件链接，必须经自有对象存储；阿里云百炼默认走内置临时存储，配置自有存储后优先自有存储、临时存储兜底；其他引擎直接上传。
 
 ### 云端上传须知
@@ -88,14 +90,13 @@ dsh plugin --profile web add dsh-voice-to-text       # 网页版（安装后重�
 <dataRoot>/                      默认 ~/.dsh/data/dsh-voice-to-text
 ├── models/<model-dir>/          已下载的 ONNX 模型
 ├── uploads/                     页面上传的临时文件（提交后即删除）
-├── transcripts/                 默认输出目录
 └── jobs/<jobId>/
     ├── job.json                 任务状态、进度、结果、错误
     ├── input.<ext>              上传文件的副本
     ├── audio-16k.wav            解码后的单声道 WAV（按 keepWav 策略保留）
-    ├── transcript.json          结构化逐字稿
-    ├── transcript.<md|srt|txt>  导出文件
-    └── alignment.json           说话人区间 / VAD / 单元（用于重新分离）
+    ├── transcript.json          结构化逐字稿（含逐句时间戳；md/srt/txt 由客户端现场渲染导出）
+    ├── alignment.json           说话人区间 / VAD / 单元（用于重新分离）
+    └── diarize-debug.json       句级声纹改判的诊断快照（成功与失败都记录）
 ```
 
 ## 安全与信任模型
@@ -128,6 +129,7 @@ npm run smoke:client                                                 # vm 中加
 npm run smoke:dom -- [dataRoot] [model] [audio]                      # jsdom 挂载真实 client.js 连真实 Host
 npm run smoke:visual                                                 # 无头 Chromium 截图到 .shots/（明/暗）
 node scripts/debug-vad.mjs <wav>                                     # 打印 VAD 与分离区间
+node scripts/smoke-volcengine.mjs                                    # 真凭据冒烟火山引擎（读 ~/.dsh 凭据与 storage 配置）
 ```
 
 macOS 可用 `say -v Tingting -o test.aiff "…"` 生成测试语音。
@@ -147,7 +149,7 @@ test/                    node --test 单元测试
 
 ### 错误码
 
-任务失败时 `job.error.code` 为稳定错误码：`env/ffmpeg-missing`、`env/no-audio-stream`、`env/decode-failed`、`env/tar-missing`、`model/download-failed`、`model/checksum-mismatch`、`engine/start-failed`、`provider/credentials-missing`、`provider/consent-required`、`provider/auth-failed`、`provider/rate-limited`、`provider/request-failed`、`upload/too-large`、`upload/too-long`、`upload/invalid-file`、`upload/no-uploader`、`job/cancelled`、`job/interrupted`、`job/wav-missing`、`internal`。`retryable` 为真时页面与工具会提示可重试。
+任务失败时 `job.error.code` 为稳定错误码：`env/ffmpeg-missing`、`env/no-audio-stream`、`env/decode-failed`、`env/tar-missing`、`model/download-failed`、`model/checksum-mismatch`、`engine/start-failed`、`provider/credentials-missing`、`provider/consent-required`、`provider/auth-failed`、`provider/rate-limited`、`provider/quota`、`provider/request-failed`、`provider/unknown`、`input/unsupported`、`upload/too-large`、`upload/too-long`、`upload/invalid-file`、`upload/no-uploader`、`job/busy`、`job/not-found`、`job/invalid-state`、`job/cancelled`、`job/interrupted`、`job/wav-missing`、`internal`。`retryable` 为真时页面与工具会提示可重试。
 
 ## License
 

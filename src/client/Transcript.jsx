@@ -4,7 +4,7 @@ import { api } from './api.js';
 import { t } from './i18n.js';
 import { Callout, Button, Dialog, DiarizationFields, Icon, IconButton, Kbd, Menu, Select, Spinner, clock, copyText, cx, dateLong, speakerStyle } from './components.jsx';
 import { DEFAULT_DIARIZATION } from '../shared/models.js';
-import { LOCAL_PROVIDERS } from '../shared/constants.js';
+import { LOCAL_PROVIDERS, OUTPUT_FORMATS } from '../shared/constants.js';
 
 /** Whisper language codes with native names; '' = let the engine detect. */
 export const LANGUAGES = [
@@ -79,9 +79,87 @@ function SpeakerName({ name, onSubmit }) {
   );
 }
 
+/** Sentences whose speaker confidence falls below this are flagged for review in the reader. */
+const LOW_CONFIDENCE = 0.6;
+
+/** Hover chip on each sentence: a native select with two optgroups — reassign just this sentence,
+ *  or this one and every sentence after it (the common "the rest is also this speaker" case). */
+function ReassignChip({ seg, speakers, speakerName, onPick, onSplitStart, canSplit }) {
+  const change = (e) => {
+    const v = e.target.value;
+    e.target.value = ''; // reset so picking the same speaker twice still fires onChange
+    if (!v) return;
+    const sep = v.indexOf(':');
+    const kind = v.slice(0, sep);
+    const arg = v.slice(sep + 1);
+    if (kind === 'split') onSplitStart(seg);
+    else onPick(seg, arg, kind === 'rest');
+  };
+  return (
+    <span className="stt-seg-spk">
+      <select value="" onChange={change} aria-label={t('reader.reassign')} title={t('reader.reassign')}>
+        <option value="" disabled>{speakerName(seg.speaker)}</option>
+        <optgroup label={t('reader.reassignOne')}>
+          {speakers.map((sp) => <option key={sp.id} value={`one:${sp.id}`}>{speakerName(sp.id)}</option>)}
+        </optgroup>
+        <optgroup label={t('reader.reassignRest')}>
+          {speakers.map((sp) => <option key={sp.id} value={`rest:${sp.id}`}>{speakerName(sp.id)}</option>)}
+        </optgroup>
+        {onSplitStart && canSplit ? (
+          <optgroup label={t('reader.split')}>
+            <option value="split:0">{t('reader.split')}</option>
+          </optgroup>
+        ) : null}
+      </select>
+    </span>
+  );
+}
+
+/** Candidate split points: sentence-final punctuation, then LOCAL MAXIMA of word gaps (a gap
+ *  bigger than both neighbours — ordinary similar gaps would just walk one word per click).
+ *  Returns [{at, score}] in text order; the caller sorts and picks the initial suggestion.
+ *  at = index of the right half's first word. */
+/** A segment carries word-level timestamps when its word list has ≥2 entries (a split needs a gap to sit in). */
+const hasWordTimestamps = (/** @type {any} */ seg) => Array.isArray(seg.words) && seg.words.length >= 2;
+
+function splitCandidates(words) {
+  const gap = (/** @type {number} */ j) => (words[j + 1].start ?? 0) - (words[j].end ?? 0);
+  const pts = [];
+  for (let j = 0; j < words.length - 1; j++) {
+    const punct = /[。！？…；]/.test(words[j].w ?? '');
+    const g = gap(j);
+    const localMax = g > 0 && (j === 0 || g >= gap(j - 1)) && (j >= words.length - 2 || g > gap(j + 1));
+    if (punct || localMax) pts.push({ at: j + 1, score: (punct ? 10 : 0) + g });
+  }
+  return pts;
+}
+
+/** Text-only engines (subtitle-style cloud output, no word timestamps): offer punctuation
+ *  positions, or the midpoint when the sentence has none. at = character index of the right half. */
+function charCandidates(text) {
+  const chars = [...(text ?? '')];
+  const pts = [];
+  for (let j = 0; j < chars.length - 1; j++) {
+    if (/[。！？…；，]/.test(chars[j])) pts.push({ at: j + 1, score: /[。！？…；]/.test(chars[j]) ? 10 : 1 });
+  }
+  if (!pts.length) pts.push({ at: Math.floor(chars.length / 2), score: 0 });
+  return pts;
+}
+
+/** Candidates kept sorted by text position so "next suggestion" always walks forward; the initial
+ *  pick is the highest-scoring one (punctuation beats gaps). */
+function rankedCandidates(pts) {
+  const ats = [...pts].sort((a, b) => a.at - b.at).map((p) => p.at);
+  const best = pts.reduce((m, p) => (p.score > m.score ? p : m), pts[0]);
+  return { ats, idx: Math.max(0, ats.indexOf(best.at)) };
+}
+
 /** One speaker turn in the reading column. Memoized: playback only re-renders the turns whose
  *  active sentence changed, not the whole transcript (which can be hundreds of sentences). */
-const TurnSection = React.memo(function TurnSection({ turn, activeSegId, speakerIndex, fallbackIndex, speakerName, onRename, seek }) {
+const TurnSection = React.memo(function TurnSection({ turn, activeSegId, speakerIndex, fallbackIndex, speakerName, onRename, onPick, seek, multi, speakers, split, onSplitStart }) {
+  // Split state arrives as one bundle (see Transcript); destructure back to the historical names
+  // so the rendering body stays untouched. Every field is absent while `split` is null.
+  const { segId: splitSegId, at: splitAt, charMode: splitCharMode, onAt: onSplitAt, onNext: onSplitNext, onConfirm: onSplitConfirm, onCancel: onSplitCancel, last: lastSplit, onUndo: onSplitUndo, onDismiss: onSplitDismiss } = split ?? {};
   return (
     <section className="stt-turn" style={speakerStyle(speakerIndex.get(turn.speaker) ?? fallbackIndex)}>
       <header className="stt-turn-who">
@@ -89,12 +167,47 @@ const TurnSection = React.memo(function TurnSection({ turn, activeSegId, speaker
         <span className="stt-turn-start">{clock(turn.items[0].seg.start)}</span>
       </header>
       <div className="stt-turn-body">
-        {turn.items.map(({ seg, i }) => (
-          <p key={seg.id ?? i} className="stt-seg" data-active={i === activeSegId ? 'true' : undefined} onClick={() => seek(Math.max(0, seg.start - 0.25))}>
-            <span className="stt-seg-time">{clock(seg.start)}</span>
-            <span className="stt-seg-text">{seg.text}</span>
-          </p>
-        ))}
+        {turn.items.map(({ seg, i }) => {
+          const splitting = splitSegId === seg.id;
+          return (
+            <p key={seg.id ?? i} className="stt-seg" data-active={i === activeSegId ? 'true' : undefined}
+              data-lowconf={multi && seg.speakerConfidence != null && seg.speakerConfidence < LOW_CONFIDENCE ? 'true' : undefined}
+              onClick={() => seek(Math.max(0, seg.start - 0.25))}>
+              {multi && speakers.length > 1 ? <ReassignChip seg={seg} speakers={speakers} speakerName={speakerName} onPick={onPick} onSplitStart={onSplitStart} canSplit={!splitting && (hasWordTimestamps(seg) || (seg.text ?? '').length >= 2)} /> : null}
+              <span className="stt-seg-time">{clock(seg.start)}</span>
+              <span className="stt-seg-text">
+                {splitting
+                  ? (splitCharMode
+                    ? [...(seg.text ?? '')].map((ch, j) => (
+                      <React.Fragment key={j}>
+                        {j === splitAt ? <span className="stt-split-line" aria-hidden="true" /> : null}
+                        <span className="stt-split-word" onClick={(e) => { e.stopPropagation(); onSplitAt(j); }}>{ch}</span>
+                      </React.Fragment>
+                    ))
+                    : seg.words.map((w, j) => (
+                      <React.Fragment key={j}>
+                        {j === splitAt ? <span className="stt-split-line" aria-hidden="true" /> : null}
+                        <span className="stt-split-word" onClick={(e) => { e.stopPropagation(); onSplitAt(j); }}>{w.w}</span>
+                      </React.Fragment>
+                    )))
+                  : seg.text}
+              </span>
+              {lastSplit != null && seg.id === lastSplit && multi ?
+                <span className="stt-undo-row" onClick={(e) => e.stopPropagation()}>
+                  <button type="button" className="stt-seg-undo" onClick={onSplitUndo}>{t('reader.splitUndo')}</button>
+                  <button type="button" className="stt-undo-close" aria-label={t('reader.splitDismiss')} title={t('reader.splitDismiss')}
+                    onClick={onSplitDismiss}><Icon name="x" size={12} /></button>
+                </span> : null}
+              {splitting ?
+                <span className="stt-split-bar" onClick={(e) => e.stopPropagation()}>
+                  <small className="stt-split-hint">{t('reader.splitHint')}</small>
+                  <Button icon="refresh" onClick={onSplitNext}>{t('reader.splitNext')}</Button>
+                  <Button variant="primary" onClick={onSplitConfirm}>{t('reader.splitConfirm')}</Button>
+                  <Button onClick={onSplitCancel}>{t('reader.splitCancel')}</Button>
+                </span> : null}
+            </p>
+          );
+        })}
       </div>
     </section>
   );
@@ -102,9 +215,10 @@ const TurnSection = React.memo(function TurnSection({ turn, activeSegId, speaker
 
 /**
  * @param {{ job: any, transcript: any, onBack: () => void, onRename: (id: string, name: string|null) => Promise<void>|void,
+ *   onReassign?: (changes: { id: number, speaker: string }[]) => Promise<void>|void,
  *   onRediarize: (params: any) => Promise<void>, onRetry: () => void, onRemove: () => void, notify: (text: string, kind?: string) => void, busy?: boolean }} props
  */
-export function Transcript({ job, transcript, onBack, onRename, onRediarize, onRetry, onRemove, notify, busy = false, diarDefault, onCancelJob }) {
+export function Transcript({ job, transcript, onBack, onRename, onReassign, onRediarize, onRetry, onRemove, notify, busy = false, diarDefault, onCancelJob }) {
   const segments = transcript?.segments ?? [];
   const speakers = transcript?.speakers ?? [];
   const duration = transcript?.input?.durationSeconds ?? job.result?.durationSeconds ?? 0;
@@ -182,21 +296,103 @@ export function Transcript({ job, transcript, onBack, onRename, onRediarize, onR
     if (target) seek(target.start + 0.02);
   }, [segments, active, time, seek]);
 
-  const onKey = (e) => {
-    if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey) return;
-    const el = e.target;
-    if (el instanceof HTMLElement && (el.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName))) return;
-    if (e.code === 'Space') {
-      if (el instanceof HTMLElement && el.closest('button, a, [role="button"], [role="menuitem"], [role="radio"], [role="checkbox"], [role="switch"]')) return;
-      e.preventDefault(); toggle();
-    } else if (e.key === 'ArrowLeft') { e.preventDefault(); jump(-1); }
-    else if (e.key === 'ArrowRight') { e.preventDefault(); jump(1); }
-  };
+  // Space/arrow shortcuts must work wherever focus ended up (a click can leave it on <body>,
+  // outside this subtree — a div-level onKeyDown never sees those events). Document-level listener;
+  // the body checks keep text fields and menus authoritative for their own keys.
+  const handlers = useRef({ toggle, jump }); handlers.current = { toggle, jump };
+  useEffect(() => {
+    const onKey = (e) => {
+      if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey) return;
+      // A modal dialog owns the keyboard while it is open (WAI-ARIA APG): every shortcut below —
+      // Space and the arrow keys alike — yields until it closes. Same check as the Settings Escape guard.
+      if (document.querySelector('.stt-scrim')) return;
+      const el = e.target;
+      if (!rootRef.current) return; // reader unmounted (component gone) — the listener goes with it
+      // NOTE: no `contains(el)` check here — after a slider click focus usually lands on <body>,
+      // which is NOT inside the reader; requiring containment reintroduced the dead shortcuts.
+      if (el instanceof HTMLInputElement && el.type === 'range') { el.blur(); } // a seek slider keeps focus after drag and would eat Space/arrows
+      if (el instanceof HTMLElement && (el.isContentEditable || /^(TEXTAREA|SELECT)$/.test(el.tagName))) return;
+      if (el instanceof HTMLInputElement && el.type !== 'range') return;
+      const { toggle: tog, jump: jmp } = handlers.current;
+      if (e.code === 'Space') {
+        if (el instanceof HTMLElement && el.closest('button, a, [role="button"], [role="menuitem"], [role="radio"], [role="checkbox"], [role="switch"]')) return;
+        e.preventDefault(); tog();
+      } else if (e.key === 'ArrowLeft') { e.preventDefault(); jmp(-1); }
+      else if (e.key === 'ArrowRight') { e.preventDefault(); jmp(1); }
+    };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, []);
 
   // onRename arrives fresh from the parent each render; route it through a ref so the memoized
   // TurnSection sees one stable identity and memoization actually pays off.
   const renameRef = useRef(onRename); renameRef.current = onRename;
   const rename = useCallback((id, name) => renameRef.current?.(id, name), []);
+  // Same ref trick for per-sentence reassignment: expand "from here on" picks here, where the
+  // whole segment list lives, into one flat change batch for the API.
+  const reassignRef = useRef(onReassign); reassignRef.current = onReassign;
+  const reassignPick = useCallback((seg, speaker, rest) => {
+    const idx = segments.findIndex((s) => s.id === seg.id);
+    if (idx < 0) return;
+    const scope = rest ? segments.slice(idx) : [seg];
+    const changes = scope.filter((s) => s.speaker !== speaker).map((s) => ({ id: s.id, speaker }));
+    // Same contract as splitConfirm: the App-level handler toasts failures; swallow the rejection
+    // so a failed "from here on" pick never becomes an unhandled rejection.
+    if (changes.length) Promise.resolve(reassignRef.current?.(changes)).catch(() => {});
+  }, [segments]);
+  const lowConfCount = useMemo(() => (multi ? segments.reduce((n, s) => n + (s.speakerConfidence != null && s.speakerConfidence < LOW_CONFIDENCE ? 1 : 0), 0) : 0), [segments, multi]);
+
+  // Sentence split (fix "one segment contains two speakers"): preview a split line at candidate
+  // word gaps, cycle candidates, confirm posts {id, splitAt} through the same PATCH channel.
+  // Numbers only in TurnSection props so memoization skips every non-splitting row.
+  const [splitSegId, setSplitSegId] = useState(-1);
+  const [splitCand, setSplitCand] = useState({ ats: [], idx: 0, charMode: false });
+  const [lastSplit, setLastSplit] = useState(null); // id of the right half of the last confirmed split
+  const startSplit = useCallback((seg) => {
+    const charMode = !hasWordTimestamps(seg);
+    const raw = charMode ? charCandidates(seg.text) : splitCandidates(seg.words);
+    const { ats, idx } = rankedCandidates(raw);
+    setSplitCand({ ats, idx, charMode });
+    setSplitSegId(seg.id);
+  }, []);
+  // click-to-place: jump the preview line to the clicked word/character; the suggestion list
+  // stays position-sorted, so "换一处推荐" keeps walking forward from wherever the user placed it.
+  const pickSplitAt = useCallback((at) => setSplitCand((c) => {
+    const ats = c.ats.includes(at) ? c.ats : [...c.ats, at].sort((a, b) => a - b);
+    return { ...c, ats, idx: ats.indexOf(at) };
+  }), []);
+  const splitNext = useCallback(() => setSplitCand((c) => ({ ...c, idx: (c.idx + 1) % Math.max(1, c.ats.length) })), []);
+  const splitCancel = useCallback(() => setSplitSegId(-1), []);
+  const splitConfirm = useCallback(() => {
+    // No side effects inside state updaters: read the current values from the closure, fire the
+    // request, and arm "merge back" ONLY on success — a failed split must not leave an undo
+    // button behind (its mergeIds would target two unrelated adjacent segments).
+    if (splitSegId < 0 || !splitCand.ats.length) { setSplitSegId(-1); return; }
+    const at = splitCand.ats[splitCand.idx];
+    Promise.resolve(reassignRef.current?.([splitCand.charMode ? { id: splitSegId, splitChar: at } : { id: splitSegId, splitAt: at }]))
+      .then(() => {
+        // refreshTranscript renumbers ids to array indexes, so the new right half is segId+1.
+        setLastSplit(splitSegId + 1);
+      })
+      .catch(() => {}); // toast already shown by the App-level handler
+    setSplitSegId(-1);
+  }, [splitSegId, splitCand]);
+  const splitUndo = useCallback(() => {
+    // Read `lastSplit` from the closure: side effects do not belong in a state updater (updaters
+    // must stay pure — StrictMode replays them and would fire the merge request twice).
+    if (lastSplit != null) Promise.resolve(reassignRef.current?.([{ mergeIds: [lastSplit - 1, lastSplit] }])).catch(() => {}); // toast already shown by the App-level handler
+    setLastSplit(null);
+  }, [lastSplit]);
+  const splitDismiss = useCallback(() => setLastSplit(null), []);
+  // All split state travels to TurnSection as one bundle (memo shallow-compares props): rows the
+  // split does not touch receive a stable `null` instead of ten changing props.
+  const split = useMemo(() => (splitSegId < 0 && lastSplit == null ? null : {
+    segId: splitSegId, at: splitSegId >= 0 ? splitCand.ats[splitCand.idx] : -1, charMode: splitCand.charMode,
+    onAt: pickSplitAt, onNext: splitNext, onConfirm: splitConfirm, onCancel: splitCancel, onDismiss: splitDismiss,
+    last: lastSplit, onUndo: splitUndo,
+  }), [splitSegId, splitCand, lastSplit, pickSplitAt, splitNext, splitConfirm, splitCancel, splitDismiss, splitUndo]);
+  // Only the turn holding the splitting row (or the undo row) carries the bundle.
+  const splitFor = (turn) => (split && turn.items.some(({ i }) => segments[i] && (segments[i].id === split.segId || segments[i].id === split.last)) ? split : null);
 
   // timeupdate fires ~4×/s; quantize the clock position to 0.5 s and skip redundant state writes
   // so long playback cannot drive hundreds of no-op re-renders.
@@ -213,22 +409,18 @@ export function Transcript({ job, transcript, onBack, onRename, onRediarize, onR
   const name = job.input?.name || job.id;
   const engineLabel = t(`engine.${job.provider}`);
   const model = job.result?.model ?? job.model ?? '';
-  const outputs = job.result?.outputs ?? [];
   const base = name.replace(/\.[^.]+$/, '');
 
   const copyAll = async () => {
     const text = multi ? segments.map((s) => `${speakerName(s.speaker)}：${s.text}`).join('\n') : segments.map((s) => s.text).join('\n');
     try { await copyText(text); notify?.(t('job.copiedText'), 'ok'); } catch { notify?.(t('common.copyFailed'), 'error'); }
   };
-  const copyDir = async () => {
-    try { await copyText(job.result?.outputDir ?? ''); notify?.(t('job.copiedDir'), 'ok'); } catch { notify?.(t('common.copyFailed'), 'error'); }
-  };
 
   const exportItems = [
-    ...outputs.map((o) => ({ label: t(`format.${o.format}.label`), meta: `.${o.format}`, icon: 'file-text', href: api.downloadUrl(job.id, o.format), download: `${base}.${o.format}` })),
-    ...(outputs.length ? ['-'] : []),
+    // B1: all four formats render on demand — no completion-time snapshot list.
+    ...OUTPUT_FORMATS.map((f) => ({ label: t(`format.${f}.label`), meta: `.${f}`, icon: 'file-text', href: api.downloadUrl(job.id, f), download: `${base}.${f}` })),
+    '-',
     { label: t('job.copyText'), icon: 'copy', onSelect: copyAll },
-    { label: t('job.copyDir'), icon: 'folder', onSelect: copyDir },
   ];
   const moreItems = [
     { label: t('job.retry'), icon: 'refresh', onSelect: () => onRetry?.() },
@@ -241,7 +433,7 @@ export function Transcript({ job, transcript, onBack, onRename, onRediarize, onR
   };
 
   return (
-    <div className="stt-reader" ref={rootRef} tabIndex={-1} onKeyDown={onKey}>
+    <div className="stt-reader" ref={rootRef} tabIndex={-1}>
       <audio ref={audioRef} className="stt-audio" src={api.audioUrl(job)} preload="metadata"
         onLoadedMetadata={() => { setReady(true); setFailed(false); if (audioRef.current && Number.isFinite(audioRef.current.duration)) setAudioDur(audioRef.current.duration); if (audioRef.current) audioRef.current.playbackRate = rate; }}
         onTimeUpdate={onTime} onPlay={() => setPlaying(true)} onPause={() => setPlaying(false)} onEnded={() => setPlaying(false)} onError={() => { setFailed(true); setReady(false); }} />
@@ -297,7 +489,8 @@ export function Transcript({ job, transcript, onBack, onRename, onRediarize, onR
               </div>
               <input type="range" className="stt-range is-scrub" min={0} max={scrubMax || 0} step={0.05} value={Math.min(time, scrubMax || 0)} disabled={!ready}
                 aria-label={t('player.seek')} onChange={(e) => seek(Number(e.target.value))}
-                onPointerMove={scrubHover} onPointerLeave={() => setHoverT(null)} />
+                onPointerMove={scrubHover} onPointerLeave={() => setHoverT(null)}
+                onPointerUp={(e) => e.currentTarget.blur()} />
               {scrubMax > 0 && hoverT != null && (
                 <div className="stt-scrub-tip" style={{ '--tip-x': `${(hoverT / scrubMax) * 100}%` }} aria-hidden="true">{clock(hoverT)}</div>
               )}
@@ -320,12 +513,18 @@ export function Transcript({ job, transcript, onBack, onRename, onRediarize, onR
         </div>
       )}
 
+      {multi && lowConfCount > 0 && (
+        <div className="stt-lowconf"><Icon name="alert" size={14} />{t('reader.lowconf', { n: lowConfCount })}</div>
+      )}
+
       <div className={cx('stt-transcript', !multi && 'is-solo')} ref={scrollRef}>
         <article className="stt-turns">
           {turns.map((turn, ti) => (
             <TurnSection key={`${turn.speaker}-${ti}`} turn={turn}
               activeSegId={turn.items.some(({ i }) => i === active) ? active : -1}
-              speakerIndex={speakerIndex} fallbackIndex={ti} speakerName={speakerName} onRename={rename} seek={seek} />
+              speakerIndex={speakerIndex} fallbackIndex={ti} speakerName={speakerName} onRename={rename}
+              onPick={reassignPick} seek={seek} multi={multi} speakers={speakers}
+              split={splitFor(turn)} onSplitStart={startSplit} />
           ))}
         </article>
       </div>

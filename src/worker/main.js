@@ -9,12 +9,13 @@
  *   POST /vad        { model, wavPath, threshold?, minSilence?, minSpeech?, maxSpeech? }
  *   POST /asr        { engine: 'whisper'|'paraformer', files, wavPath, language?, hotwords?, numThreads?, units, punctModel? }
  *   POST /diarize    { segModel, embModel, wavPath, numThreads?, numSpeakers?, threshold? }
+ *   POST /embed      { embModel, wavPath, spans: [{ start, end }], numThreads? }
  *   POST /punctuate  { model, texts, numThreads? }
  */
 import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
 import { readWav } from '../shared/wav.js';
-import { groupWords, sentencesFromWords, syntheticTimestamps, wordsFromTokens, guessLanguage } from '../shared/align.js';
+import { groupWords, sentencesFromWords, stripRichTagTokens, syntheticTimestamps, withConfidence, wordsFromTokens, guessLanguage } from '../shared/align.js';
 import { DEFAULT_DIARIZATION } from '../shared/models.js';
 import { readJson } from '../shared/http.js';
 import { cached, claim, hold, loadedKeys, releaseIfIdle, releaseModel, sweep, unclaim } from './cache.js';
@@ -79,6 +80,18 @@ function buildPunctuator(/** @type {string} */ model, /** @type {number|undefine
   return new sherpa.OfflinePunctuation({ model: { ctTransformer: model, numThreads: threads(numThreads), provider: 'cpu', debug: 0 } });
 }
 
+function buildSenseVoice(/** @type {{model: string, tokens: string}} */ files, /** @type {number|undefined} */ numThreads) {
+  return new sherpa.OfflineRecognizer({
+    featConfig: { sampleRate: SAMPLE_RATE, featureDim: 80 },
+    modelConfig: {
+      // An empty per-request language lets SenseVoice tag each slice itself (it emits a rich
+      // language tag we strip); ITN keeps digits as "2024 年" instead of "二零二四年".
+      senseVoice: { model: files.model, language: '', useInverseTextNormalization: 1 },
+      tokens: files.tokens, numThreads: threads(numThreads), provider: 'cpu', debug: 0,
+    },
+  });
+}
+
 function buildDiarizer(/** @type {string} */ segModel, /** @type {string} */ embModel, /** @type {number|undefined} */ numThreads) {
   return new sherpa.OfflineSpeakerDiarization({
     segmentation: { pyannote: { model: segModel }, numThreads: threads(numThreads), provider: 'cpu', debug: 0 },
@@ -89,11 +102,24 @@ function buildDiarizer(/** @type {string} */ segModel, /** @type {string} */ emb
   });
 }
 
+function buildSpeakerEmbedder(/** @type {string} */ embModel, /** @type {number|undefined} */ numThreads) {
+  return new sherpa.SpeakerEmbeddingExtractor({ model: embModel, numThreads: threads(numThreads), provider: 'cpu', debug: 0 });
+}
+
 // ---------------------------------------------------------------- handlers
 
+// One job's request sequence (/diarize → /asr → /embed) decodes the same 16 kHz wav up to three
+// times; remembering the last result skips re-reading a 1-hour recording's ~230 MB of samples.
+// Capacity 1 + a byte admission cap: a job's requests run sequentially, so the slot always holds
+// the current job's wav; a file beyond the cap (~2.3h at 16 kHz Float32) is used and dropped
+// instead of pinning hundreds of MB for the rest of the worker's life.
+const WAV_CACHE_MAX_BYTES = 512 * 1024 * 1024;
+let lastWav;
 async function loadWav(/** @type {string} */ wavPath) {
+  if (lastWav?.path === wavPath) return lastWav.wav;
   const wav = await readWav(wavPath);
   if (wav.sampleRate !== SAMPLE_RATE) throw Object.assign(new Error(`expected 16 kHz WAV, got ${wav.sampleRate}`), { code: 'env/decode-failed' });
+  lastWav = wav.samples.byteLength <= WAV_CACHE_MAX_BYTES ? { path: wavPath, wav } : undefined;
   return wav;
 }
 
@@ -157,6 +183,48 @@ async function handleAsr(body, res) {
   let finalLanguage = '';
   /** Whether the paraformer's hotword fields were accepted by the native build. */
   let hotwordsApplied = false;
+  /**
+   * Shared CTC unit loop (paraformer / sensevoice): token timestamps → words → grouped chunks →
+   * punctuated sentences. Streams per-unit progress and honours client cancellation.
+   * @param {any} recognizer
+   * @param {{ stripRichTags?: boolean, chunkSeconds?: number }} opts stripRichTags drops SenseVoice's <|…|> tokens
+   * @param {any} punctuator optional CT-Transformer punctuator applied per chunk
+   */
+  const runCtcUnits = async (/** @type {any} */ recognizer, /** @type {{ stripRichTags?: boolean, chunkSeconds?: number }} */ opts, /** @type {any} */ punctuator) => {
+    /** @type {any[]} */
+    const out = [];
+    for (let i = 0; i < body.units.length; i++) {
+      // Let pending socket events run between units so a client disconnect is observed.
+      await new Promise((resolve) => setImmediate(resolve));
+      if (res.destroyed || res.req.socket?.destroyed) throw Object.assign(new Error('client disconnected'), { code: 'job/cancelled' });
+      const u = body.units[i];
+      const stream = recognizer.createStream();
+      stream.acceptWaveform({ sampleRate, samples: slice(u.sliceStart ?? u.start, u.sliceEnd ?? u.end) });
+      recognizer.decode(stream);
+      const r = recognizer.getResult(stream);
+      // Timestamps are relative to the slice: shift them onto the recording's timeline. Some
+      // sherpa-onnx builds return no timestamps at all (empty array), which used to collapse every
+      // sentence onto the unit start — a 20s+ seek error. Fall back to distributing the tokens
+      // evenly across the slice, so sentence times stay within a couple of seconds.
+      const offset = u.sliceStart ?? u.start;
+      let tokens = r.tokens ?? [];
+      if (opts.stripRichTags) tokens = stripRichTagTokens(tokens);
+      const real = r.timestamps ?? [];
+      const realUsable = real.length >= tokens.length && real.some((x) => x > 0);
+      const times = realUsable ? real : syntheticTimestamps(tokens, 0, (u.sliceEnd ?? u.end) - offset);
+      const words = wordsFromTokens(tokens, times).map((w) => ({ ...w, s: w.s + offset, e: w.e + offset }));
+      const chunkSeconds = opts.chunkSeconds ?? 15;
+      for (const group of groupWords(words, { maxSeconds: chunkSeconds })) {
+        const raw = group.map((w) => w.w).join('');
+        const punctuated = punctuator ? punctuator.addPunct(raw) : raw;
+        for (const s of sentencesFromWords(group, punctuated, { maxSeconds: chunkSeconds })) {
+          out.push({ start: s.start, end: s.end, speaker: u.speaker, ...withConfidence(u), text: s.text, words: s.words, unit: i });
+        }
+      }
+      res.write(`${JSON.stringify({ type: 'progress', done: i + 1, total })}\n`);
+    }
+    return out;
+  };
   if (body.engine === 'whisper') {
     const requested = (body.language ?? '').trim().toLowerCase();
     // "" and "auto" both leave Whisper to detect the language itself for every unit.
@@ -219,9 +287,18 @@ async function handleAsr(body, res) {
             if (process.env.DSH_STT_WORKER_DEBUG) console.error(`[dsh-voice-to-text worker] unit ${i}: re-decoded as ${forced}: ${JSON.stringify(text)}`);
           }
         }
-        results.push({ start: u.start, end: u.end, speaker: u.speaker, text });
+        results.push({ start: u.start, end: u.end, speaker: u.speaker, ...withConfidence(u), text });
         res.write(`${JSON.stringify({ type: 'progress', done: i + 1, total })}\n`);
       }
+    } finally { release(); }
+  } else if (body.engine === 'sensevoice') {
+    // SenseVoice punctuates and ITN-normalises itself, so unlike paraformer no punctuator model
+    // is requested; the host never sends punctModel for this engine.
+    const key = `sensevoice:${body.files.model}`;
+    const release = hold([key]);
+    try {
+      const recognizer = cached(key, () => buildSenseVoice(body.files, body.numThreads));
+      results.push(...await runCtcUnits(recognizer, { stripRichTags: true, chunkSeconds: body.chunkSeconds }, undefined));
     } finally { release(); }
   } else {
     const paraKey = `paraformer:${body.files.model}:${body.hotwords?.file ?? ''}`;
@@ -229,38 +306,11 @@ async function handleAsr(body, res) {
     const release = hold(punctKey ? [paraKey, punctKey] : [paraKey]);
     try {
       const built = cached(paraKey, () => buildParaformer(body.files, body.numThreads, body.hotwords));
-      const recognizer = built.recognizer;
       hotwordsApplied = built.hotwordsApplied;
       const punctuator = punctKey ? cached(punctKey, () => buildPunctuator(body.punctModel, body.numThreads)) : undefined;
-      for (let i = 0; i < total; i++) {
-        // Let pending socket events run between units so a client disconnect is observed.
-        await new Promise((resolve) => setImmediate(resolve));
-        if (res.destroyed || res.req.socket?.destroyed) throw Object.assign(new Error('client disconnected'), { code: 'job/cancelled' });
-        const u = body.units[i];
-        const stream = recognizer.createStream();
-        stream.acceptWaveform({ sampleRate, samples: slice(u.sliceStart ?? u.start, u.sliceEnd ?? u.end) });
-        recognizer.decode(stream);
-        const r = recognizer.getResult(stream);
-        // Timestamps are relative to the slice: shift them onto the recording's timeline. Some
-        // sherpa-onnx builds return no timestamps at all for paraformer (empty array), which used to
-        // collapse every sentence onto the unit start — a 20s+ seek error. Fall back to distributing
-        // the tokens evenly across the slice, so sentence times stay within a couple of seconds.
-        const offset = u.sliceStart ?? u.start;
-        const tokens = r.tokens ?? [];
-        const real = r.timestamps ?? [];
-        const realUsable = real.length >= tokens.length && real.some((x) => x > 0);
-        const times = realUsable ? real : syntheticTimestamps(tokens, 0, (u.sliceEnd ?? u.end) - offset);
-        const words = wordsFromTokens(tokens, times).map((w) => ({ ...w, s: w.s + offset, e: w.e + offset }));
-        // Paraformer emits no punctuation: group the raw words, punctuate each group, then cut sentences.
-        for (const group of groupWords(words, { maxSeconds: body.chunkSeconds ?? 15 })) {
-          const raw = group.map((w) => w.w).join('');
-          const punctuated = punctuator ? punctuator.addPunct(raw) : raw;
-          for (const s of sentencesFromWords(group, punctuated, { maxSeconds: body.chunkSeconds ?? 15 })) {
-            results.push({ start: s.start, end: s.end, speaker: u.speaker, text: s.text, words: s.words, unit: i });
-          }
-        }
-        res.write(`${JSON.stringify({ type: 'progress', done: i + 1, total })}\n`);
-      }
+      // Paraformer emits no punctuation: the shared loop groups the raw words, punctuates each
+      // group, then cuts sentences.
+      results.push(...await runCtcUnits(built.recognizer, { chunkSeconds: body.chunkSeconds }, punctuator));
     } finally { release(); }
   }
   return { segments: results, language: finalLanguage, hotwordsApplied };
@@ -273,7 +323,10 @@ async function handleDiarize(body, res) {
   const release = hold([key]);
   try {
     const diar = cached(key, () => buildDiarizer(body.segModel, body.embModel, body.numThreads));
-    diar.setConfig({ clustering: body.numSpeakers ? { numClusters: body.numSpeakers } : { threshold: body.threshold ?? DEFAULT_DIARIZATION.threshold } });
+    // numClusters mode is broken in sherpa-onnx-node 1.13.8 (it returns one segment spanning the
+    // whole file), so clustering always runs in threshold mode; enforcing a requested speaker
+    // count is done downstream by limitSpeakers + refineSpeakers in the host.
+    diar.setConfig({ clustering: { threshold: body.threshold ?? DEFAULT_DIARIZATION.threshold } });
     const t0 = Date.now();
     let segs;
     // Newer sherpa-onnx builds run the pass on a worker thread and report per-chunk progress;
@@ -305,6 +358,45 @@ async function handlePunctuate(body) {
   } finally { release(); }
 }
 
+/**
+ * Per-span speaker embeddings for the Host's centroid rescoring: the diarizer's clustering decides
+ * turn boundaries, but short answers and boundary straddlers are where it errs; an embedding lets
+ * the Host compare each span against per-speaker centroids and reassign with a confidence.
+ * Spans shorter than 0.25 s (or clipped to nothing) yield null — such embeddings are unreliable.
+ * @param {{ embModel: string, wavPath: string, spans?: { start: number, end: number }[], numThreads?: number }} body
+ * @param {import('node:http').ServerResponse} res
+ */
+async function handleEmbed(body, res) {
+  if (!Array.isArray(body.spans) || body.spans.length === 0) return { embeddings: [], elapsedMs: 0 };
+  const { samples, sampleRate } = await loadWav(body.wavPath);
+  const key = `embed:${body.embModel}`;
+  const release = hold([key]);
+  try {
+    const extractor = cached(key, () => buildSpeakerEmbedder(body.embModel, body.numThreads));
+    const duration = samples.length / sampleRate;
+    const t0 = Date.now();
+    const embeddings = [];
+    for (const span of body.spans) {
+      // A cancelled job must not keep the worker grinding through the remaining spans.
+      if (res.destroyed || res.req?.socket?.destroyed) throw Object.assign(new Error('client disconnected'), { code: 'job/cancelled' });
+      const start = Math.max(0, Math.min(span.start ?? 0, duration));
+      const end = Math.max(start, Math.min(span.end ?? 0, duration));
+      const clip = samples.subarray(Math.floor(start * sampleRate), Math.ceil(end * sampleRate));
+      let embedding = null;
+      if (clip.length >= sampleRate * 0.25) {
+        const stream = extractor.createStream();
+        stream.acceptWaveform({ sampleRate, samples: clip });
+        // enableExternalBuffer=false: the default creates an N-API external buffer that Electron's
+        // runtime refuses ("External buffers are not allowed") — DSH spawns the worker with its own
+        // Electron binary, which silently killed every /embed request (turn-level AND sentence-level).
+        if (extractor.isReady(stream)) embedding = Array.from(/** @type {Float32Array} */ (extractor.compute(stream, false)));
+      }
+      embeddings.push(embedding);
+    }
+    return { embeddings, elapsedMs: Date.now() - t0 };
+  } finally { release(); }
+}
+
 // ---------------------------------------------------------------- server
 
 /** Answer a streaming endpoint as ndjson: the handler may write progress lines, we bookend with `done`. */
@@ -325,6 +417,7 @@ const server = createServer(async (req, res) => {
     if (path === '/ping') { res.setHeader('content-type', 'application/json'); res.end(JSON.stringify({ ok: true, loaded: loadedKeys() })); return; }
     if (path === '/vad') { await streamNdjson(res, () => handleVad(body, res)); return; }
     if (path === '/diarize') { await streamNdjson(res, () => handleDiarize(body, res)); return; }
+    if (path === '/embed') { await streamNdjson(res, () => handleEmbed(body, res)); return; }
     if (path === '/punctuate') { res.setHeader('content-type', 'application/json'); res.end(JSON.stringify(await handlePunctuate(body))); return; }
     if (path === '/asr') { await streamNdjson(res, () => handleAsr(body, res)); return; }
     res.statusCode = 404; res.end('not found');

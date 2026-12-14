@@ -11,7 +11,7 @@ import { extensionOf } from '../shared/format.js';
 import { MODEL_CATALOG } from '../shared/models.js';
 import { CONFIG_KEYS, resolveConfig } from './config.js';
 import { SttError } from './errors.js';
-import { playableType, queryOf, readBody, readJson, sendError, sendJson, serveFile } from './http.js';
+import { playableType, queryOf, readBody, readJson, sendError, sendJson, sendText, serveFile } from './http.js';
 
 const ACCEPTED_AUDIO = new Set(['.wav', '.mp3', '.m4a', '.aac', '.flac', '.ogg', '.oga', '.opus', '.wma', '.amr', '.aiff', '.aif', '.mp4', '.mov', '.mkv', '.webm', '.mp2', '.m4b', '.m4v', '.wv', '.ac3', '.ts']);
 
@@ -118,6 +118,7 @@ export function registerRoutes(ctx, service) {
       if (parts[2] === 'cancel' && method === 'POST') { sendJson(res, 200, { job: await withAudioUrl(await service.cancel(parts[1])) }); return; }
       if (parts[2] === 'retry' && method === 'POST') { sendJson(res, 202, { job: await service.retry(parts[1], await readJson(req)) }); return; }
       if (parts[2] === 'speakers' && method === 'PATCH') { { const r = await service.renameSpeakers(parts[1], await readJson(req)); sendJson(res, 200, { job: await withAudioUrl(r.record), transcript: r.transcript }); } return; }
+      if (parts[2] === 'segments' && method === 'PATCH') { const body = await readJson(req); const r = await service.reassignSegments(parts[1], body.changes); sendJson(res, 200, { job: await withAudioUrl(r.record), transcript: r.transcript }); return; }
       if (parts[2] === 'rediarize' && method === 'POST') { sendJson(res, 202, await service.rediarize(parts[1], await readJson(req))); return; }
       if (parts[2] === 'transcript.json' && method === 'GET') { sendJson(res, 200, { transcript: await service.transcriptJson(parts[1]) }); return; }
       if (parts[2] === 'transcript' && method === 'GET') {
@@ -133,7 +134,9 @@ export function registerRoutes(ctx, service) {
         if (!OUTPUT_FORMATS.includes(format)) throw new SttError('upload/invalid-file', `unknown format ${format}`);
         const job = await service.get(parts[1]);
         if (!job.result) throw new SttError('job/not-found', 'the job has no transcript yet');
-        await serveFile(req, res, join(service.store.dir(parts[1]), `transcript.${format}`), { contentType: 'text/plain; charset=utf-8', download: `${job.input.name}.${format}` });
+        // 导出必须现场渲染（readTranscript）：回读缓存文件会把设置变更之前的旧时间线发给用户。
+        const text = await service.readTranscript(parts[1], format);
+        sendText(res, 200, text, { 'content-disposition': `attachment; filename*=UTF-8''${encodeURIComponent(`${job.input.name}.${format}`)}` });
         return;
       }
       if (parts[2] === 'audio' && (method === 'GET' || method === 'HEAD')) {
@@ -181,14 +184,17 @@ async function updateConfig(ctx, patch) {
   return { ok: true, config: next, restarting: true };
 }
 
-/** Deep-merge the patch into the stored config (sections such as `diarization` are edited field by field). */
-function mergeConfig(current, inherited, patch) {
+/** Deep-merge the patch into the stored config (sections such as `diarization` are edited field by field).
+ * `null` leaves mean "remove this key" (diffConfig reports draft deletions that way) so the field
+ * falls back to its schema default instead of storing a null the schema would reject. Exported for tests. */
+export function mergeConfig(current, inherited, patch) {
   const out = { ...current };
   for (const [k, v] of Object.entries(patch)) {
     if (v && typeof v === 'object' && !Array.isArray(v)) {
       const base = { ...(inherited[k] ?? {}), ...(current[k] ?? {}) };
       out[k] = mergeConfig(base, {}, v);
-    } else out[k] = v;
+    } else if (v === null) delete out[k];
+    else out[k] = v;
   }
   return out;
 }

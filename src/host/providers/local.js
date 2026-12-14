@@ -2,9 +2,10 @@
  * Local providers (sherpa-onnx, inside the engine worker):
  *  - whisper: path A, per-unit recognition (≤ 20 s units from VAD ∩ turns)
  *  - paraformer: path A2, longer chunks (≤ 30 s) with char-level timestamps + punctuation model
+ *  - sensevoice: path A2, like paraformer but multi-lingual (zh/en/ja/ko/yue) with native punctuation
  * Speaker diarisation is shared (local-common.js `localDiarize`) and driven by the pipeline.
  */
-import { buildChunks, buildUnits } from '../../shared/align.js';
+import { buildChunks, buildUnits, withConfidence } from '../../shared/align.js';
 import { catalogEntry } from '../../shared/models.js';
 import { SttError } from '../errors.js';
 import { ensureModels, firstExisting, modelPath, runVad, writeHotwords } from './local-common.js';
@@ -19,7 +20,7 @@ import { ensureModels, firstExisting, modelPath, runVad, writeHotwords } from '.
 
 async function vad(o) {
   const dirs = await ensureModels(o.models, [catalogEntry('vad', 'silero')], { onPhase: o.onPhase, signal: o.signal });
-  return runVad(o.engine, modelPath(dirs, 'vad', 'silero', 'silero_vad.onnx'), o.wavPath, o.signal);
+  return runVad(o.engine, modelPath(dirs, 'vad', 'silero', 'silero_vad.onnx'), o.wavPath, o.signal, o.config.vad);
 }
 
 /** @param {{ dataRoot: string }} deps */
@@ -44,7 +45,7 @@ export function createWhisperProvider(deps) {
         onProgress: o.onProgress,
       });
       const segments = result.segments.map((/** @type {any} */ s, /** @type {number} */ i) => ({ ...s, unit: i }));
-      return { segments, provider: 'whisper', model: `whisper-${model}`, language: result.language || language || 'auto', path: 'A', unitSpeakers: units.map((u) => ({ start: u.start, end: u.end, speaker: u.speaker })) };
+      return { segments, provider: 'whisper', model: `whisper-${model}`, language: result.language || language || 'auto', path: 'A', unitSpeakers: units.map((u) => ({ start: u.start, end: u.end, speaker: u.speaker, ...withConfidence(u) })) };
     },
   };
 }
@@ -73,6 +74,33 @@ export function createParaformerProvider(deps) {
       });
       const segments = result.segments.map((/** @type {any} */ s) => ({ ...s }));
       return { segments, provider: 'paraformer', model: 'paraformer-zh-2023-09-14', language: 'zh', path: 'A2' };
+    },
+  };
+}
+
+/** @param {{ dataRoot: string }} deps */
+export function createSenseVoiceProvider(deps) {
+  return {
+    id: 'sensevoice', label: 'SenseVoice 多语', path: 'A2', diarizes: false, cloud: false, input: 'local', vad,
+    /** @param {RunOptions} o */
+    async transcribe(o) {
+      const dirs = await ensureModels(o.models, [catalogEntry('sensevoice', 'small')], { onPhase: o.onPhase, signal: o.signal });
+      const dir = modelPath(dirs, 'sensevoice', 'small');
+      if (!o.vadSpans?.length) o.vadSpans = (await vad(o)).spans;
+      const chunks = buildChunks(o.vadSpans, o.turns, { maxSeconds: o.config.chunkMaxSeconds, mergeGapSeconds: 1 });
+      if (chunks.length === 0) throw new SttError('env/no-audio-stream', 'no speech was detected in the audio');
+      const result = await o.engine.request('/asr', {
+        engine: 'sensevoice',
+        // SenseVoice prints its own punctuation and number normalisation (ITN), so no punctuator
+        // model is needed; the worker strips the <|…|> rich tags it wraps output in.
+        files: { model: `${dir}/model.int8.onnx`, tokens: `${dir}/tokens.txt` },
+        wavPath: o.wavPath, numThreads: o.config.threads, units: chunks, chunkSeconds: 15,
+      }, {
+        signal: o.signal,
+        onProgress: o.onProgress,
+      });
+      const segments = result.segments.map((/** @type {any} */ s) => ({ ...s }));
+      return { segments, provider: 'sensevoice', model: 'sensevoice-small', language: result.language || 'auto', path: 'A2' };
     },
   };
 }

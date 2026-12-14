@@ -27,3 +27,11 @@ export async function readJson(req) {
   if (buf.length === 0) return {};
   try { return JSON.parse(buf.toString('utf8')); } catch { throw new SttError('upload/invalid-file', 'request body is not valid JSON'); }
 }
+
+/** Reject with `makeError()` unless `p` settles within `ms`; the timeout timer is always cleared.
+ *  @template T @param {Promise<T>} p @param {number} ms @param {() => Error} makeError @returns {Promise<T>} */
+export function raceTimeout(p, ms, makeError) {
+  let timer;
+  const timeout = new Promise((/** @type {never} */ _, rej) => { timer = setTimeout(() => rej(makeError()), ms); });
+  return Promise.race([p, timeout]).finally(() => clearTimeout(timer));
+}

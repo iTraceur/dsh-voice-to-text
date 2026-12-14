@@ -5,7 +5,8 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { normalizeTurns, renumberSpeakers, smoothTurns } from '../../shared/align.js';
+import { mergeAdjacentTurns, normalizeTurns, renumberSpeakers, smoothTurns } from '../../shared/align.js';
+import { limitSpeakers, refineSpeakers } from '../../shared/speaker-refine.js';
 import { DEFAULT_DIARIZATION, catalogEntry, modelsForJob } from '../../shared/models.js';
 import { SttError } from '../errors.js';
 
@@ -31,7 +32,7 @@ export async function ensureModels(models, entries, hooks = {}) {
         if (p.phase !== 'download') return;
         const ratio = (p.fileIndex + (p.totalBytes ? p.bytes / p.totalBytes : 0)) / Math.max(1, p.fileCount);
         void hooks.onPhase?.('downloading', {
-          model: entry.label, file: p.file, downloadedBytes: p.bytes, totalBytes: p.totalBytes,
+          model: entry.label, kind: entry.kind, file: p.file, downloadedBytes: p.bytes, totalBytes: p.totalBytes,
           modelBytes: Math.round(totalBytes * ratio), modelTotalBytes: totalBytes,
         });
       },
@@ -39,6 +40,17 @@ export async function ensureModels(models, entries, hooks = {}) {
     dirs[`${entry.kind}/${entry.id}`] = (await models.status(entry.kind, entry.id)).dir;
   }
   return dirs;
+}
+
+/** Resolve the embedding model a diarisation run needs: map the configured preset to a catalog
+ *  entry, install it on demand, and return the model path. Shared by the pipeline's per-sentence
+ *  speaker re-judgement; callers that batch-install diarisation + embedding entries together
+ *  (runDiarization) inline the same three steps instead, to keep one download progress stream. */
+export async function resolveEmbeddingModel(models, { embedding, language, config, signal }) {
+  const kind = embeddingKindFor(embedding, language, config);
+  const embEntry = catalogEntry('embedding', kind);
+  const dirs = await ensureModels(models, [embEntry], { signal });
+  return { kind, embModel: modelPath(dirs, 'embedding', kind, embEntry.files[0].name) };
 }
 
 /**
@@ -107,10 +119,56 @@ export async function writeHotwords(dataRoot, hotwords, defaultScore) {
  * @param {string} wavPath
  * @param {AbortSignal} signal
  */
-export async function runVad(engine, model, wavPath, signal) {
+export async function runVad(engine, model, wavPath, signal, vadConfig) {
   // /vad answers as ndjson (coarse progress lines + one done line); we only need the done line.
-  const r = await engine.request('/vad', { model, wavPath }, { signal });
+  // `vadConfig` is the `vad` config section; the config schema always materialises it with defaults.
+  const r = await engine.request('/vad', {
+    model, wavPath,
+    minSilence: vadConfig.minSilenceSeconds,
+    minSpeech: vadConfig.minSpeechSeconds,
+    maxSpeech: vadConfig.maxSpeechSeconds,
+  }, { signal });
   return { spans: r.spans ?? [], durationSeconds: r.durationSeconds };
+}
+
+/** POST a /embed request: one speaker embedding per [start, end] span of the 16 kHz wav.
+ *
+ * Embedding inference memory scales with span length — a long monologue folded into one turn
+ * (162 s in the wild) pushed a single Conv pass past the worker's onnxruntime arena limit and
+ * hard-crashed the process (a native abort no JS catch can intercept). Spans longer than
+ * `MAX_EMBED_SPAN_SECONDS` are therefore split into chunks and their embeddings merged back to
+ * one per input span by duration-weighted mean, which matches the model's own mean-pooling over
+ * frames. The returned `embeddings` still correspond one-to-one with the input spans.
+ * @type {number}
+ */
+export const MAX_EMBED_SPAN_SECONDS = 15;
+
+export async function embedSpans(/** @type {{ request(path: string, body: Record<string, unknown>, opts?: Record<string, unknown>): Promise<any> }} */ engine, /** @type {string} */ embModel, /** @type {string} */ wavPath, /** @type {{ start: number, end: number }[]} */ spans, /** @type {number} */ numThreads, /** @type {AbortSignal} */ signal) {
+  if (spans.every((s) => s.end - s.start <= MAX_EMBED_SPAN_SECONDS)) {
+    return engine.request('/embed', { embModel, wavPath, numThreads, spans }, { signal });
+  }
+  /** @type {{ span: number, start: number, end: number }[]} */
+  const jobs = [];
+  spans.forEach((s, i) => {
+    let start = s.start;
+    while (s.end - start > MAX_EMBED_SPAN_SECONDS) {
+      jobs.push({ span: i, start, end: start + MAX_EMBED_SPAN_SECONDS });
+      start += MAX_EMBED_SPAN_SECONDS;
+    }
+    jobs.push({ span: i, start, end: s.end });
+  });
+  const r = await engine.request('/embed', { embModel, wavPath, numThreads, spans: jobs.map(({ start, end }) => ({ start, end })) }, { signal });
+  /** @type {{ sum: number[], weight: number }[]} */
+  const acc = spans.map(() => ({ sum: [], weight: 0 }));
+  jobs.forEach((j, k) => {
+    const vec = r.embeddings[k];
+    const weight = j.end - j.start;
+    const a = acc[j.span];
+    if (a.sum.length === 0) a.sum = Array.from(vec, (v) => v * weight);
+    else vec.forEach((v, d) => { a.sum[d] += v * weight; });
+    a.weight += weight;
+  });
+  return { ...r, embeddings: acc.map((a) => a.sum.map((v) => v / a.weight)) };
 }
 
 /**
@@ -122,9 +180,7 @@ export async function runVad(engine, model, wavPath, signal) {
 export async function runDiarization(deps, wavPath, params) {
   const config = deps.config;
   const language = deps.language ?? config.defaultLanguage;
-  // Auto: Chinese (or an unknown language, since Chinese recordings are the primary use case) uses the
-  // 3D-Speaker ERes2Net model; every other language uses TitaNet.
-  const kind = params.embedding === 'auto' ? (!language || /zh|cn|chinese|中文/i.test(language) ? 'zh' : 'en') : params.embedding;
+  const kind = embeddingKindFor(params.embedding, language, config);
   const embEntry = catalogEntry('embedding', kind);
   const entries = [catalogEntry('diarization', 'pyannote-seg-3-0'), embEntry];
   const dirs = await ensureModels(deps.models, entries, { onPhase: deps.onPhase, signal: deps.signal });
@@ -147,6 +203,19 @@ export async function runDiarization(deps, wavPath, params) {
   }
   const { renumber } = renumberSpeakers(turns);
   turns = turns.map((t) => ({ ...t, speaker: renumber(t.speaker) }));
+  // The fold above can leave same-speaker neighbours or nested turns that smoothTurns never saw
+  // (it ran on the pre-fold labels); merge them so alignSegmentsToTurns gets a clean timeline.
+  turns = mergeAdjacentTurns(turns);
+  // Centroid rescoring pass (batch 1b): re-embed each turn and let per-speaker centroids re-judge
+  // the labels clustering got wrong (short answers, boundary straddlers), stamping a confidence.
+  // Pure refinement — any failure here keeps the clustering result untouched.
+  try {
+    const e = await embedSpans(deps.engine, embModel, wavPath, turns.map((t) => ({ start: t.start, end: t.end })), config.threads, deps.signal);
+    const refined = refineSpeakers(turns, e.embeddings ?? [], { numSpeakers: params.numSpeakers });
+    turns = turns.map((t, i) => ({ ...t, speaker: refined.speakers[i], ...(refined.speakerConfidence[i] !== undefined ? { speakerConfidence: refined.speakerConfidence[i] } : {}) }));
+  } catch (err) {
+    console.error(`[dsh-voice-to-text] speaker refine skipped: ${/** @type {Error} */ (err)?.message ?? err}`);
+  }
   return { turns, embedding: kind, elapsedMs: r.elapsedMs };
 }
 
@@ -159,35 +228,14 @@ export async function runDiarization(deps, wavPath, params) {
 export async function localDiarize(o, params) {
   const r = await runDiarization(o, o.wavPath, params);
   const dirs = await ensureModels(o.models, [catalogEntry('vad', 'silero')], { onPhase: o.onPhase, signal: o.signal });
-  r.vadSpans = (await runVad(o.engine, modelPath(dirs, 'vad', 'silero', 'silero_vad.onnx'), o.wavPath, o.signal)).spans;
+  r.vadSpans = (await runVad(o.engine, modelPath(dirs, 'vad', 'silero', 'silero_vad.onnx'), o.wavPath, o.signal, o.config.vad)).spans;
   return r;
 }
 
-/** Keep the `n` speakers with the most speech time; reassign the others to the temporally nearest kept speaker. */
-function limitSpeakers(/** @type {{start:number,end:number,speaker:string}[]} */ turns, /** @type {number} */ n) {
-  const totals = new Map();
-  for (const t of turns) totals.set(t.speaker, (totals.get(t.speaker) ?? 0) + (t.end - t.start));
-  const kept = new Set([...totals.entries()].sort((a, b) => b[1] - a[1]).slice(0, n).map(([s]) => s));
-  if (kept.size === 0) return turns;
-  const centroids = new Map();
-  for (const [s, total] of totals) if (kept.has(s)) centroids.set(s, { sum: 0, total });
-  for (const t of turns) {
-    const c = centroids.get(t.speaker);
-    if (c) c.sum += ((t.start + t.end) / 2) * (t.end - t.start);
-  }
-  const center = (/** @type {string} */ s) => { const c = centroids.get(s); return c && c.total ? c.sum / c.total : 0; };
-  return turns.map((t) => (kept.has(t.speaker) ? t : { ...t, speaker: nearest(t, kept, center) }));
-}
-
-function nearest(/** @type {{start:number,end:number}} */ t, /** @type {Set<string>} */ kept, /** @type {(s: string) => number} */ center) {
-  const mid = (t.start + t.end) / 2;
-  let best = 'spk_0';
-  let bestDist = Infinity;
-  for (const s of kept) {
-    const d = Math.abs(center(s) - mid);
-    if (d < bestDist) { bestDist = d; best = s; }
-  }
-  return best;
-}
-
 export { catalogEntry };
+
+/** Auto embedding-model kind: Chinese (or unknown, since Chinese recordings are the primary use case) uses ERes2Net, every other language uses TitaNet. */
+export function embeddingKindFor(/** @type {string|undefined} */ embedding, /** @type {string|undefined} */ language, /** @type {any} */ config) {
+  const lang = language ?? config?.defaultLanguage;
+  return embedding === 'auto' || embedding === undefined ? (!lang || /zh|cn|chinese|中文/i.test(lang) ? 'zh' : 'en') : embedding;
+}

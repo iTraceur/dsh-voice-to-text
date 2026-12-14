@@ -39,7 +39,6 @@ function ItemMark({ job }) {
 
 export function JobItem({ job, selected, onSelect, onCancel, onRetry, onRemove }) {
   const active = isActiveJob(job);
-  const first = job.result?.outputs?.[0];
   return (
     <div className={cx('stt-item', selected && 'is-on', `is-${job.state}`)}>
       {/* The row stays inert; a transparent cover carries the button semantics so the real action
@@ -50,6 +49,7 @@ export function JobItem({ job, selected, onSelect, onCancel, onRetry, onRemove }
         <div className="stt-item-title" title={job.input?.name || job.id}>{job.input?.name || job.id}</div>
         <div className="stt-item-sub">
           <span>{engineLabel(job, t)}</span>
+          {active ? <span className="stt-item-phase">{t(`phase.${job.progress?.phase ?? 'queued'}`)}</span> : null}
           {job.result?.durationSeconds ? <span>{clock(job.result.durationSeconds)}</span> : null}
         </div>
         {active ? <div className="stt-item-meter"><i style={{ width: `${Math.max(4, pct(job))}%` }} /></div> : null}
@@ -58,8 +58,8 @@ export function JobItem({ job, selected, onSelect, onCancel, onRetry, onRemove }
         <span className="stt-item-time">{stamp(job.createdAt)}</span>
         <span className="stt-item-acts">
           {active ? <IconButton icon="x" size={14} label={t('job.cancel')} onClick={(e) => { e.stopPropagation(); onCancel(job.id); }} /> : null}
-          {job.state === 'done' && first ? (
-            <a className="stt-icon-btn" href={api.downloadUrl(job.id, first.format)} download aria-label={t('job.export')} title={t('job.export')} onClick={(e) => e.stopPropagation()}>
+          {job.state === 'done' ? (
+            <a className="stt-icon-btn" href={api.downloadUrl(job.id, 'md')} download aria-label={t('job.export')} title={t('job.export')} onClick={(e) => e.stopPropagation()}>
               <Icon name="download" size={14} />
             </a>
           ) : null}
@@ -123,7 +123,7 @@ export function App() {
   const [env, setEnv] = useState(null);
   const [config, setConfig] = useState(null);
   const [providers, setProviders] = useState([]);
-  const [draft, setDraft] = useState({ file: null, provider: '', language: '', speakers: undefined, diarization: true, formats: [], hotwords: '', useHotwords: false, agree: false, acked: false });
+  const [draft, setDraft] = useState({ file: null, provider: '', language: '', speakers: undefined, diarization: true, hotwords: '', useHotwords: false, agree: false, acked: false });
   /** null, or `{ phase: 'upload' | 'submit', p }` — p is the 0..1 transfer fraction while uploading. */
   const [uploading, setUploading] = useState(null);
   const [busy, setBusy] = useState(false);
@@ -160,7 +160,7 @@ export function App() {
   const loadLibrary = useCallback(async () => {
     const [e, c, p] = await Promise.all([api.env(), api.config(), api.providers()]);
     setEnv(e); setConfig(c); setProviders(p);
-    setDraft((d) => ({ ...d, provider: d.provider || c.defaultProvider || 'whisper', formats: d.formats?.length ? d.formats : (c.output?.formats?.length ? [...c.output.formats] : ['md']) }));
+    setDraft((d) => ({ ...d, provider: d.provider || c.defaultProvider || 'whisper' }));
     return c;
   }, []);
   useEffect(() => {
@@ -251,7 +251,11 @@ export function App() {
     if (active?.cloud) return null;
     if (env.engine && /fail|error|crash/i.test(String(env.engine.state))) return { kind: 'bad', to: 'engines', text: t('env.engineError') };
     const state = String(env.engine?.state ?? 'stopped');
-    if (state === 'ready') return { kind: 'ok', to: 'engines', text: t('env.ready') };
+    if (state === 'ready') {
+      return env.engine?.busy
+        ? { kind: 'busy', to: 'engines', text: t('env.busy') }
+        : { kind: 'ok', to: 'engines', text: t('env.ready') };
+    }
     if (state === 'starting') return { kind: 'busy', to: 'engines', text: t('env.starting'), hint: t('settings.env.engine.idleHint') };
     return { kind: 'neutral', to: 'engines', text: t('env.idle'), hint: t('settings.env.engine.idleHint') };
   }, [env, providers, draft.provider]);
@@ -284,15 +288,16 @@ export function App() {
     const wasHome = !viewRef.current.selectedId && viewRef.current.tab === 'library';
     try {
       const up = await api.upload(file, (p) => setUploading({ phase: 'upload', p }), { signal: abort.signal });
-      const options = { provider, language: draft.language || undefined, diarization: draft.diarization, formats: draft.formats, speakerCount: draft.speakers || undefined };
+      const options = { provider, language: draft.language || undefined, diarization: draft.diarization, speakerCount: draft.speakers || undefined };
       if (provider === 'paraformer' && draft.useHotwords && draft.hotwords?.trim()) options.hotwords = draft.hotwords.trim();
       if (CLOUD_PROVIDERS.includes(provider)) { options.cloudConsent = true; if (!draft.acked) rememberCloudAck(provider); }
       // Transfer done — the job can no longer be cancelled from here; stop advertising a cancel.
       setUploading({ phase: 'submit', p: 1 });
       const r = await api.submit({ type: 'upload', uploadId: up.uploadId, name: file.name }, options);
       setDraft((d) => ({ ...d, file: null, agree: false, acked: cloudAcked(provider) }));
+      refreshJobs(); // idle polling runs every 5s — without this the new job sits invisible in the list
       if (wasHome) select(r.job.id);
-      notify(t('home.queued'), 'ok');
+      notify(t('home.submitted'), 'ok');
     } catch (err) {
       // Cancelling is the user's own action, not a failure to report.
       if (err?.code !== 'upload/cancelled') fail(err);
@@ -306,10 +311,28 @@ export function App() {
     setConfirmRemove(null);
     try { await api.remove(id); if (id === selectedId) setSelectedId(null); refreshJobs(); } catch (err) { fail(err); }
   };
+  /** Swap the job from a speaker-mutating PATCH response, then land the transcript snapshot it
+   *  embeds. Guarded on the job still being selected, before the fetch (skip the request and its
+   *  transcript round-trip entirely) and again before the writes: if the user switched away while
+   *  the request was in flight, landing the old job/transcript here would clobber the view they
+   *  switched to (same guard as retry/remove). */
+  const applyTranscriptUpdate = async (doFetch) => {
+    const id = job.id;
+    if (viewRef.current.selectedId !== id) return;
+    const r = await doFetch();
+    if (viewRef.current.selectedId !== id) return;
+    setJob(r.job ?? r); setTranscript(r.transcript ?? await api.transcriptJson(id));
+  };
   const rename = async (speakerId, name) => {
     const names = { ...(job?.speakerNames ?? {}) };
     if (name) names[speakerId] = name; else delete names[speakerId];
-    try { const r = await api.renameSpeakers(job.id, names); setJob(r.job ?? r); const tr = await api.transcriptJson(job.id); setTranscript(tr); } catch (err) { fail(err); }
+    try { await applyTranscriptUpdate(() => api.renameSpeakers(job.id, names)); } catch (err) { fail(err); }
+  };
+  // Per-sentence speaker correction ("this sentence (and the rest) is speaker X").
+  const reassign = async (changes) => {
+    // rethrow so split-confirm can tell failure from success (a failed split must not arm "merge
+    // back" — the undo would otherwise merge two unrelated adjacent segments).
+    try { await applyTranscriptUpdate(() => api.setSegmentSpeakers(job.id, changes)); } catch (err) { fail(err); throw err; }
   };
   const rediarize = async (params) => {
     setBusy(true);
@@ -337,7 +360,7 @@ export function App() {
   } else {
     const showTranscript = Boolean(transcript) && hasTranscript(job) && (job.state === 'done' || viewFailedResult);
     if (showTranscript) {
-      view = <Transcript key={job.id} job={job} transcript={transcript} diarDefault={config?.diarization} onCancelJob={cancel} onBack={goHome} onRename={rename} onRediarize={rediarize} onRetry={() => retry(job.id)} onRemove={() => setConfirmRemove(job)} notify={notify} busy={busy} />;
+      view = <Transcript key={job.id} job={job} transcript={transcript} diarDefault={config?.diarization} onCancelJob={cancel} onBack={goHome} onRename={rename} onReassign={reassign} onRediarize={rediarize} onRetry={() => retry(job.id)} onRemove={() => setConfirmRemove(job)} notify={notify} busy={busy} />;
     } else if (job.state === 'done') {
       view = transcriptError ? (
         <div className="stt-loading">

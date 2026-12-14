@@ -6,6 +6,10 @@
    ───────────────────────────────────────────────────────────────────────────── */
 
 /* 0 · tokens ---------------------------------------------------------------- */
+/* No horizontal page scroll, ever: an overflowing child (long error text, a menu mid-flip)
+   must never stretch the host page — clip instead of scroll. */
+body { overflow-x: clip; }
+
 .stt-root {
   /* surface */
   --dh-bg: var(--dsw-alias-bg-base, #ffffff);
@@ -379,6 +383,7 @@ body[data-ds-dark-theme] .stt-root {
 .stt-menu-item {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 10px;
   width: 100%;
   padding: 8px 10px;
@@ -395,6 +400,8 @@ body[data-ds-dark-theme] .stt-root {
 .stt-menu-item > svg { flex: none; color: var(--dh-ink-3); }
 .stt-menu-item > span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .stt-menu-item > small { font: 11px var(--dh-mono); color: var(--dh-ink-4); }
+.stt-menu-item > small.stt-menu-item-meta { flex: none; margin-left: 6px; font: 11px var(--dh-sans); color: var(--dh-ink-4); }
+.stt-menu-item > small.stt-menu-item-desc { flex: 1 1 100%; margin-top: 1px; font: 11px/1.45 var(--dh-sans); text-align: left; }
 .stt-menu-item:hover { background: var(--dh-hover); }
 .stt-menu-item[data-danger='true'], .stt-menu-item[data-danger='true'] > svg { color: var(--dh-bad); }
 .stt-menu-item[data-danger='true']:hover { background: var(--dh-bad-soft); }
@@ -453,7 +460,7 @@ body[data-ds-dark-theme] .stt-root {
   font-size: 13px;
   box-shadow: var(--dh-shadow-pop);
   transform: translateX(-50%);
-  animation: stt-rise 0.2s var(--dh-ease);
+  animation: stt-toast-rise 0.2s var(--dh-ease);
 }
 .stt-toast.is-error, .stt-toast.is-ok { color: #fff; }
 .stt-toast.is-error { background: var(--dh-bad); }
@@ -850,6 +857,36 @@ body[data-ds-dark-theme] .stt-root {
 .stt-seg::before { content: ''; position: absolute; top: 8px; bottom: 8px; left: 0; width: 2px; border-radius: 2px; background: var(--spk); opacity: 0; transition: opacity var(--dh-dur-fast) var(--dh-ease); }
 .stt-seg:hover { background: var(--dh-hover); }
 .stt-seg[data-active='true'] { background: var(--spk-soft); }
+/* per-sentence speaker reassignment chip: hidden until the sentence is hovered */
+.stt-seg-spk { position: absolute; top: 4px; left: 3.4rem; opacity: 0; pointer-events: none; transition: opacity var(--dh-dur-fast) var(--dh-ease); }
+/* one compact 22px glyph button; all sentence actions (reassign / reassign-rest / split) live in
+   its native optgroup menu, so hover covers only ~2 characters instead of the whole first line */
+.stt-seg-spk select {
+  appearance: none; -webkit-appearance: none; width: 26px; height: 22px; padding: 0;
+  border: 1px solid var(--dh-faint); border-radius: 6px;
+  background: var(--dh-card) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='10' viewBox='0 0 12 10'%3E%3Cpath d='M3 2h6M9 2L7 0M9 2L7 4M9 8H3M3 8l2-2M3 8l2 2' fill='none' stroke='%23888' stroke-width='1.2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") center / 12px 10px no-repeat;
+  color: transparent; cursor: pointer;
+}
+.stt-seg-spk select:focus-visible { outline: 1px solid var(--dh-line); }
+.stt-seg:hover .stt-seg-spk, .stt-seg-spk:focus-within { opacity: 1; pointer-events: auto; }
+/* sentence split: inline preview line + confirm bar (entry lives in the reassign menu) */
+.stt-split-line { display: inline-block; width: 2px; height: 1.05em; margin: 0 3px; vertical-align: text-bottom; background: var(--dh-warn); border-radius: 1px; }
+/* split preview: every word/character is a click target that places the line */
+.stt-split-word { cursor: pointer; border-radius: 2px; }
+.stt-split-word:hover { background: color-mix(in srgb, var(--dh-warn) 22%, transparent); }
+.stt-split-bar { grid-column: 2; justify-self: start; display: inline-flex; align-items: center; gap: 6px; }
+.stt-split-bar .stt-btn { height: 24px; padding: 0 8px; font-size: 12px; }
+.stt-split-hint { font-size: 11px; color: var(--dh-ink-3); white-space: nowrap; }
+/* the segment is a two-column grid (time | text): park the bar/undo on their own row under the
+   text column, or they land in the narrow 3.4rem time column and clip */
+.stt-undo-row { grid-column: 2; justify-self: start; display: inline-flex; align-items: center; gap: 0; margin-top: 2px; }
+.stt-seg-undo { height: 24px; padding: 0 8px; border: 1px solid var(--dh-faint); border-right: none; border-radius: 6px 0 0 6px; background: var(--dh-card); color: var(--dh-ink-2); font-size: 12px; cursor: pointer; white-space: nowrap; }
+.stt-seg-undo:hover { background: var(--dh-hover); color: var(--dh-ink-1); }
+.stt-undo-close { display: inline-flex; align-items: center; justify-content: center; width: 24px; height: 24px; border: 1px solid var(--dh-faint); border-left: none; border-radius: 0 6px 6px 0; background: var(--dh-card); color: var(--dh-ink-3); cursor: pointer; }
+.stt-undo-close:hover { background: var(--dh-hover); color: var(--dh-ink-1); }
+/* low speaker confidence: left rule tinted warn so suspect attributions stand out while reading */
+.stt-seg[data-lowconf='true']::before { background: var(--dh-warn); opacity: 1; }
+.stt-lowconf { display: flex; align-items: center; gap: 8px; margin: 10px var(--dh-pad-x) 0; padding: 8px 12px; border: 1px solid color-mix(in srgb, var(--dh-warn) 30%, transparent); border-radius: 8px; background: color-mix(in srgb, var(--dh-warn) 9%, transparent); color: var(--dh-ink-2); font-size: 13px; }
 .stt-seg[data-active='true']::before { opacity: 1; }
 .stt-seg-time { padding-top: 4px; font: 12px/1.7 var(--dh-mono); color: var(--dh-ink-4); font-variant-numeric: tabular-nums; transition: color var(--dh-dur-fast) var(--dh-ease); }
 .stt-seg[data-active='true'] .stt-seg-time { font-weight: 600; color: var(--spk); }
@@ -894,7 +931,7 @@ body[data-ds-dark-theme] .stt-root {
 .stt-st-nav-foot { display: flex; flex-direction: column; gap: 4px; margin-top: auto; padding: 14px 10px 4px; font-size: 12px; line-height: 1.5; color: var(--dh-ink-3); }
 .stt-st-nav-foot .stt-st-nav-label { padding: 0; }
 
-.stt-st-canvas { min-width: 0; min-height: 0; padding: 22px 28px 30px; overflow-y: auto; overscroll-behavior: contain; scrollbar-gutter: stable; animation: stt-fade 0.18s var(--dh-ease); }
+.stt-st-canvas { min-width: 0; min-height: 0; padding: 22px 28px 30px; overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain; scrollbar-gutter: stable; animation: stt-fade 0.18s var(--dh-ease); }
 .stt-st-head { display: flex; flex-direction: column; gap: 6px; max-width: 760px; margin: 0 auto; padding-bottom: 16px; border-bottom: 1px solid var(--dh-line); }
 .stt-st-page-top { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 12px; }
 .stt-st-title { margin: 0; font-size: 21px; line-height: 28px; font-weight: 600; letter-spacing: -0.015em; color: var(--dh-ink); }
@@ -957,9 +994,12 @@ body[data-ds-dark-theme] .stt-root {
 .stt-picker-top { display: flex; align-items: center; gap: 6px; max-width: 100%; }
 .stt-picker-top strong { overflow: hidden; font-size: 13px; line-height: 18px; font-weight: 550; text-overflow: ellipsis; white-space: nowrap; }
 .stt-picker.is-on .stt-picker-top strong { font-weight: 650; }
-.stt-picker small { overflow: hidden; font-size: 11px; line-height: 15px; text-overflow: ellipsis; white-space: nowrap; }
+.stt-picker small { width: 100%; min-width: 0; overflow: hidden; font-size: 11px; line-height: 15px; text-overflow: ellipsis; white-space: nowrap; }
 .stt-picker-dot { flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--dh-ok); }
 .stt-picker-dot.is-warn { background: var(--dh-warn); }
+.stt-picker-default { flex: none; margin-left: auto; padding: 1px 7px; border-radius: 999px; font-size: 10px; line-height: 15px; color: var(--dh-ok); background: color-mix(in srgb, var(--dh-ok) 12%, transparent); }
+.stt-picker-setdefault { flex: none; margin-left: auto; padding: 1px 7px; border: none; border-radius: 999px; font: 10px/15px var(--dh-sans); color: var(--dh-ink-3); background: color-mix(in srgb, var(--dh-ink) 6%, transparent); cursor: pointer; }
+.stt-picker-setdefault:hover { color: var(--dh-ink); background: color-mix(in srgb, var(--dh-ink) 12%, transparent); }
 
 /* single-choice ledger (model sizes, presets) */
 .stt-ledger { display: flex; flex-direction: column; padding: 4px; border: 1px solid var(--dh-line); border-radius: 12px; background: var(--dh-card); }
@@ -1029,6 +1069,10 @@ body[data-ds-dark-theme] .stt-root {
 
 /* 7 · motion ---------------------------------------------------------------- */
 @keyframes stt-rise { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+/* The toast is centred via translateX(-50%), so it cannot reuse stt-rise: its `to: transform:none`
+   wipes the centring offset the instant the animation ends, which showed as the toast jumping
+   from the right to the middle. */
+@keyframes stt-toast-rise { from { opacity: 0; transform: translateX(-50%) translateY(6px); } to { opacity: 1; transform: translateX(-50%); } }
 @keyframes stt-fade { from { opacity: 0; } to { opacity: 1; } }
 @keyframes stt-pop { from { opacity: 0; transform: translateY(-4px) scale(0.97); } to { opacity: 1; transform: none; } }
 @keyframes stt-spin { to { transform: rotate(360deg); } }

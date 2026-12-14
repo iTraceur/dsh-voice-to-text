@@ -7,15 +7,20 @@
  *     transcribe(o: RunOptions) → { segments, provider, model, language, path, raw? } }
  */
 import { createHmac, createHash, randomUUID } from 'node:crypto';
-import { open, readFile, stat } from 'node:fs/promises';
+import { readFile, stat } from 'node:fs/promises';
 import { extname } from 'node:path';
 import { buildUnits } from '../../shared/align.js';
+import { pad2, stripTrailingSlash } from '../../shared/format.js';
 import { catalogEntry } from '../../shared/models.js';
 import { readWavSlice } from '../../shared/wav.js';
-import { SttError } from '../errors.js';
+import { SttError, httpFailure } from '../errors.js';
 import { ensureModels, modelPath, runVad } from './local-common.js';
 
 const OPENAI_MAX_BYTES = 25 * 1024 * 1024;
+
+/** Audio extensions accepted by the upload-based vendors (xfyun and tencent share this exact set;
+ *  dashscope adds `.wv`/`.mp2` on top). */
+const UPLOAD_AUDIO_FORMATS = ['.wav', '.mp3', '.m4a', '.aac', '.flac', '.ogg', '.opus', '.mp4', '.mov', '.amr', '.wma'];
 
 const sleep = (/** @type {number} */ ms, /** @type {AbortSignal} */ signal) => new Promise((resolve, reject) => {
   const t = setTimeout(resolve, ms);
@@ -30,8 +35,7 @@ export function assertHttpsBaseUrl(url, provider) {
 /** Read a JSON HTTP error into a SttError. @param {Response} res @param {string} what */
 async function httpError(res, what) {
   const text = (await res.text().catch(() => '')).slice(0, 400);
-  const code = res.status === 401 || res.status === 403 ? 'provider/auth-failed' : res.status === 413 ? 'upload/too-large' : res.status === 429 ? 'provider/rate-limited' : 'provider/request-failed';
-  return new SttError(code, `${what}: HTTP ${res.status} ${text}`, { retryable: res.status >= 500 || res.status === 429, details: { status: res.status } });
+  return httpFailure(res.status, `${what}: HTTP ${res.status} ${text}`, { status: res.status });
 }
 
 /** Parse a vendor JSON body (a fetch Response or a raw string field), mapping HTML/garbage error pages to a retryable provider error. */
@@ -48,6 +52,39 @@ async function jsonBody(/** @type {Response | string} */ res, /** @type {string}
 function pollDeadline(/** @type {any} */ o) {
   const minutes = Number(o.config.jobs?.maxDurationMinutes) || 240;
   return { deadline: Date.now() + minutes * 60_000, minutes };
+}
+
+/**
+ * Vendor poll loop shared by every async provider: tick progress, sleep `pollSeconds`, fail past
+ * the deadline, and surface the query's outcome. `query` returns `{ value }` when the task is
+ * finished, `{ error }` on a vendor-side failure, or undefined to keep polling.
+ * @param {any} o
+ * @param {{ what: string, pollSeconds: number, deadline: number, minutes: number }} p
+ * @param {() => Promise<{ value: any } | { error: any } | undefined>} query
+ */
+async function pollUntil(o, p, query) {
+  const ticker = progressTicker(o.onProgress, () => o.startedAt);
+  for (;;) {
+    await ticker(o.media.durationSeconds);
+    await sleep(p.pollSeconds * 1000, o.signal);
+    if (Date.now() > p.deadline) throw new SttError('provider/timeout', `${p.what} 未在 ${p.minutes} 分钟内完成`, { retryable: true });
+    const r = await query();
+    if (r?.error) throw r.error;
+    if (r) return r.value;
+  }
+}
+
+/** Path A1 when the vendor itself returned speakers, else A2; diarization bookkeeping follows the same test.
+ *  @param {{ speaker?: string }[]} segments @param {string} method */
+function diarizationMeta(segments, method) {
+  const diarized = segments.some((s) => s.speaker);
+  return { path: diarized ? 'A1' : 'A2', diarization: diarized ? { method } : null };
+}
+
+/** Whole-file fallback: a vendor that answered with one blob of text instead of per-sentence output.
+ *  @param {{ text: string }[]} segments @param {string | undefined} text @param {number} durationSeconds */
+function wholeTextFallback(segments, text, durationSeconds) {
+  if (!segments.length && text) segments.push({ start: 0, end: durationSeconds, text: String(text).trim() });
 }
 
 /** Read one secret field, e.g. `openai/apiKey`. @param {any} o @param {string} ref @returns {Promise<string|undefined>} */
@@ -88,7 +125,7 @@ export function createOpenAiProvider(fetchImpl = fetch) {
       const apiKey = await requireCredential(o, 'openai/apiKey', 'OpenAI 兼容');
       const model = o.job.request.model ?? cfg.model;
       const language = (o.job.request.language ?? o.config.defaultLanguage ?? '').trim();
-      const baseUrl = cfg.baseUrl.replace(/\/$/, '');
+      const baseUrl = stripTrailingSlash(cfg.baseUrl);
       assertHttpsBaseUrl(baseUrl, 'openai');
       // unitFallback is a plain boolean (config schema): false disables the per-unit fallback, so an oversized
       // file is still sent whole and any vendor size error surfaces as-is.
@@ -101,7 +138,7 @@ export function createOpenAiProvider(fetchImpl = fetch) {
       // Path B fallback: ≤ 20 s units cut from the decoded WAV, recognised one by one.
       if (!o.vadSpans?.length) {
         const dirs = await ensureModels(o.models, [catalogEntry('vad', 'silero')], { onPhase: o.onPhase, signal: o.signal });
-        o.vadSpans = (await runVad(o.engine, modelPath(dirs, 'vad', 'silero', 'silero_vad.onnx'), o.wavPath, o.signal)).spans;
+        o.vadSpans = (await runVad(o.engine, modelPath(dirs, 'vad', 'silero', 'silero_vad.onnx'), o.wavPath, o.signal, o.config.vad)).spans;
       }
       const units = buildUnits(o.vadSpans, o.turns ?? [], { ...o.config.units, durationSeconds: o.media.durationSeconds });
       let done = 0;
@@ -173,7 +210,7 @@ export function dashscopeBase(url) {
 
 export function createDashscopeProvider(fetchImpl = fetch) {
   return {
-    id: 'dashscope', label: '阿里云百炼', path: 'A1', input: 'url', diarizes: true, cloud: true, accepts: ['.wav', '.mp3', '.m4a', '.aac', '.flac', '.ogg', '.opus', '.mp4', '.mov', '.amr', '.wma', '.wv', '.mp2', '.aac'],
+    id: 'dashscope', label: '阿里云百炼', path: 'A1', input: 'url', diarizes: true, cloud: true, fragmentGapSeconds: 1.2, accepts: [...UPLOAD_AUDIO_FORMATS, '.wv', '.mp2'],
     async transcribe(o) {
       const cfg = o.config.providers.dashscope;
       const apiKey = await requireCredential(o, 'dashscope/apiKey', '阿里云');
@@ -198,20 +235,16 @@ export function createDashscopeProvider(fetchImpl = fetch) {
       const body = await res.json().catch(() => ({}));
       if (!res.ok || !body?.output?.task_id) throw new SttError('provider/request-failed', `DashScope submit failed (${res.status}): ${body?.message ?? ''}`, { details: body });
       const taskId = body.output.task_id;
-      const ticker = progressTicker(o.onProgress, () => o.startedAt);
       const { deadline, minutes } = pollDeadline(o);
-      let transcriptionUrl;
-      for (;;) {
-        await ticker(o.media.durationSeconds);
-        await sleep(5000, o.signal);
+      const transcriptionUrl = await pollUntil(o, { what: 'DashScope', pollSeconds: 5, deadline, minutes }, async () => {
         const poll = await fetchImpl(`${baseUrl}/api/v1/tasks/${encodeURIComponent(taskId)}`, { headers: { Authorization: `Bearer ${apiKey}` }, signal: o.signal });
         const task = await poll.json().catch(() => ({}));
         const status = task?.output?.task_status;
-        if (status === 'SUCCEEDED') { transcriptionUrl = task.output.results?.[0]?.transcription_url; break; }
-        if (status === 'FAILED' || status === 'CANCELED' || status === 'UNKNOWN') throw new SttError('provider/request-failed', `DashScope task ${status}: ${task?.output?.message ?? ''}`, { details: task });
-        if (!poll.ok) throw await httpError(poll, 'DashScope poll');
-        if (Date.now() > deadline) throw new SttError('provider/timeout', `DashScope task did not finish within ${minutes} min`, { retryable: true });
-      }
+        if (status === 'SUCCEEDED') return { value: task.output.results?.[0]?.transcription_url };
+        if (status === 'FAILED' || status === 'CANCELED' || status === 'UNKNOWN') return { error: new SttError('provider/request-failed', `DashScope task ${status}: ${task?.output?.message ?? ''}`, { details: task }) };
+        if (!poll.ok) return { error: await httpError(poll, 'DashScope poll') };
+        return undefined;
+      });
       if (!transcriptionUrl) throw new SttError('provider/request-failed', 'DashScope returned no transcription_url');
       const tr = await fetchImpl(transcriptionUrl, { signal: o.signal });
       if (!tr.ok) throw await httpError(tr, 'DashScope result');
@@ -239,139 +272,242 @@ function numSpeakersOf(/** @type {any} */ o) {
 /* Volcengine 豆包大模型录音文件识别 (submit + query)                                                   */
 /* ------------------------------------------------------------------------------------------------ */
 
+const VOLC_FORMATS = ['wav', 'mp3', 'ogg', 'spx', 'amr', 'aac', 'm4a'];
+
 /** @param {typeof fetch} [fetchImpl] */
 export function createVolcengineProvider(fetchImpl = fetch) {
   return {
-    id: 'volcengine', label: '火山引擎', path: 'A1', input: 'url', diarizes: true, cloud: true, accepts: ['.wav', '.mp3', '.m4a', '.aac', '.flac', '.ogg', '.opus', '.mp4', '.mov', '.amr', '.wma'],
+    id: 'volcengine', label: '火山引擎', path: 'A1', input: 'url', diarizes: true, cloud: true, accepts: VOLC_FORMATS.map((f) => `.${f}`),
     async transcribe(o) {
       const cfg = o.config.providers.volcengine;
       const apiKey = await requireCredential(o, 'volcengine/apiKey', '火山引擎');
-      const appId = await credential(o, 'volcengine/appId');
-      const baseUrl = (cfg.baseUrl ?? 'https://openspeech.bytedance.com').replace(/\/$/, '');
+      const baseUrl = stripTrailingSlash(cfg.baseUrl ?? 'https://openspeech.bytedance.com');
       assertHttpsBaseUrl(baseUrl, 'volcengine');
+      // 2.0 resources: API Key is the only credential; model and resource id are fixed, not user-visible.
       const headers = {
-        'X-Api-Resource-Id': cfg.resourceId, 'X-Api-Request-Id': randomUUID(), 'X-Api-App-Id': appId ?? '', 'X-Api-Access-Key': apiKey, 'X-Api-Key': apiKey, 'Content-Type': 'application/json',
+        'X-Api-Resource-Id': 'volc.seedasr.auc', 'X-Api-Request-Id': randomUUID(), 'X-Api-Key': apiKey, 'Content-Type': 'application/json',
       };
       const numSpeakers = numSpeakersOf(o);
-      const request = { model_name: o.job.request.model ?? cfg.model, enable_itn: true, enable_punc: true, show_utterances: true, ...(numSpeakers || o.job.request.diarization !== false ? { enable_speaker_info: true } : {}), ...(cfg.ssdVersion ? { ssd_version: String(cfg.ssdVersion) } : {}) };
+      const diarized = numSpeakers || o.job.request.diarization !== false;
+      const request = {
+        model_name: o.job.request.model ?? 'bigmodel', enable_itn: true, enable_punc: true, show_utterances: true,
+        ...(diarized ? { enable_speaker_info: true, ssd_version: numSpeakers > 5 ? '300' : '200' } : {}), // separation model follows speaker count
+        // Hotwords ride in a serialized corpus.context (documented cap: 5000 words).
+        ...(Object.keys(o.job.request.hotwords ?? {}).length ? { corpus: { context: JSON.stringify({ hotwords: Object.keys(o.job.request.hotwords).slice(0, 5000).map((w) => ({ word: w })) }) } } : {}),
+      };
+      const ext = extname(o.upload.fileName ?? '').slice(1).toLowerCase();
+      if (!VOLC_FORMATS.includes(ext)) throw new SttError('input/unsupported', `火山引擎仅支持 ${VOLC_FORMATS.join('/')} 音频（收到 .${ext || '未知'}），请改用本地引擎或其它云端引擎`);
+      // Speaker separation only works when `language` is absent or zh-CN, so separation-on tasks stay in auto-dialect mode.
+      const volcLang = diarized ? undefined : { zh: 'zh-CN', en: 'en-US', ja: 'ja-JP', ko: 'ko-KR', yue: 'yue-CN', id: 'id-ID', es: 'es-MX', pt: 'pt-BR', de: 'de-DE', fr: 'fr-FR', fil: 'fil-PH', ms: 'ms-MY', th: 'th-TH', ar: 'ar-SA', it: 'it-IT', bn: 'bn-BD', el: 'el-GR', nl: 'nl-NL', ru: 'ru-RU', tr: 'tr-TR', vi: 'vi-VN', pl: 'pl-PL', ro: 'ro-RO', ne: 'ne-NP', uk: 'uk-UA' }[o.job.request.language];
       const submit = await fetchImpl(`${baseUrl}/api/v3/auc/bigmodel/submit`, {
-        method: 'POST', headers, signal: o.signal,
-        body: JSON.stringify({ user: { uid: 'dsh-voice-to-text' }, audio: { url: o.upload.url, format: extname(o.upload.fileName ?? '').slice(1).toLowerCase() || 'wav' }, request }),
+        method: 'POST', headers: { ...headers, 'X-Api-Sequence': '-1' }, signal: o.signal,
+        body: JSON.stringify({ user: { uid: 'dsh-voice-to-text' }, audio: { url: o.upload.url, format: ext, codec: 'raw', rate: 16000, bits: 16, channel: 1, ...(volcLang ? { language: volcLang } : {}) }, request }),
       });
       const submitted = await submit.json().catch(() => ({}));
-      const reqid = submitted.reqid ?? submitted.header?.task_id ?? submitted.task_id;
       const submitStatus = submit.headers.get('x-api-status-code');
-      if (!(submit.ok || submitStatus === '20000000') || !reqid) throw new SttError('provider/request-failed', `Volcengine submit failed (${submit.status} ${submitStatus ?? ''}): ${submitted.message ?? submit.headers.get('x-api-message') ?? ''}`, { details: submitted });
-      const ticker = progressTicker(o.onProgress, () => o.startedAt);
+      if (!(submit.ok || submitStatus === '20000000')) throw new SttError('provider/request-failed', `Volcengine submit failed (${submit.status} ${submitStatus ?? ''}): ${submitted.message ?? submit.headers.get('x-api-message') ?? ''}`, { details: submitted });
       const { deadline, minutes } = pollDeadline(o);
-      for (;;) {
-        await ticker(o.media.durationSeconds);
-        await sleep(5000, o.signal);
-        if (Date.now() > deadline) throw new SttError('provider/timeout', `Volcengine task did not finish within ${minutes} min`, { retryable: true });
-        const query = await fetchImpl(`${baseUrl}/api/v3/auc/bigmodel/query`, { method: 'POST', headers: { ...headers, 'X-Api-Request-Id': randomUUID() }, body: JSON.stringify({ reqid }), signal: o.signal });
+      return pollUntil(o, { what: 'Volcengine', pollSeconds: cfg.pollSeconds ?? 5, deadline, minutes }, async () => {
+        const query = await fetchImpl(`${baseUrl}/api/v3/auc/bigmodel/query`, { method: 'POST', headers, body: '{}', signal: o.signal });
         const status = query.headers.get('x-api-status-code');
         const data = await query.json().catch(() => ({}));
         if (status === '20000000') {
           const utterances = data.result?.utterances ?? [];
-          const segments = utterances.map((u) => ({ start: Number(u.start_time) / 1000, end: Number(u.end_time) / 1000, text: String(u.text ?? '').trim(), ...(u.speaker != null ? { speaker: `spk_${u.speaker}` } : u.speaker_id != null ? { speaker: `spk_${u.speaker_id}` } : {}) })).filter((s) => s.text);
-          if (!segments.length && data.result?.text) segments.push({ start: 0, end: o.media.durationSeconds, text: String(data.result.text).trim() });
-          return { segments, provider: 'volcengine', model: request.model_name, language: o.job.request.language ?? 'zh', path: segments.some((s) => s.speaker) ? 'A1' : 'A2', raw: o.config.debug ? data : undefined };
+          const speakerOf = (/** @type {any} */ u) => u.additions?.speaker ?? u.speaker ?? u.speaker_id;
+          const segments = utterances.map((u) => ({ start: Number(u.start_time) / 1000, end: Number(u.end_time) / 1000, text: String(u.text ?? '').trim(), ...(speakerOf(u) != null ? { speaker: `spk_${speakerOf(u)}` } : {}) })).filter((s) => s.text);
+          wholeTextFallback(segments, data.result?.text, o.media.durationSeconds);
+          return { value: { segments, provider: 'volcengine', model: request.model_name, language: o.job.request.language ?? 'zh', ...diarizationMeta(segments, 'volcengine'), raw: o.config.debug ? data : undefined } };
         }
-        if (status !== '20000002' && status !== '20000001') throw new SttError('provider/request-failed', `Volcengine query failed (${status}): ${query.headers.get('x-api-message') ?? data.message ?? ''}`, { details: data });
-        if (!query.ok && status == null) throw await httpError(query, 'Volcengine query');
-      }
+        // A response with no status header failed at the HTTP layer: surface the real cause.
+        if (status == null) return { error: await httpError(query, 'Volcengine query') };
+        if (status !== '20000002' && status !== '20000001') return { error: new SttError('provider/request-failed', `Volcengine query failed (${status}): ${query.headers.get('x-api-message') ?? data.message ?? ''}`, { details: data }) };
+        return undefined;
+      });
     },
   };
 }
 
 /* ------------------------------------------------------------------------------------------------ */
-/* iFlytek LFASR (语音转写): prepare → upload (slices) → merge → getProgress → getResult               */
+/* iFlytek 录音文件转写大模型 (/v2/upload urlLink → poll /v2/getResult, lattice → sentences)            */
 /* ------------------------------------------------------------------------------------------------ */
+
+/** Local time in the strict `yyyy-MM-dd'T'HH:mm:ss±HHmm` format the API requires. */
+function xfyunDateTime() {
+  const d = new Date();
+  const off = -d.getTimezoneOffset(), sign = off >= 0 ? '+' : '-', oh = Math.trunc(Math.abs(off) / 60), om = Math.abs(off) % 60;
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}T${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}${sign}${pad2(oh)}${pad2(om)}`;
+}
+
+/** Documented signature: drop empty values + `signature`, sort keys, `k=encodeURIComponent(v)` joined by `&`, HMAC-SHA1 → Base64. */
+function xfyunSignature(/** @type {Record<string, string>} */ params, /** @type {string} */ secret) {
+  const base = Object.keys(params).filter((k) => k !== 'signature' && params[k] !== '' && params[k] != null).sort()
+    .map((k) => `${k}=${encodeURIComponent(String(params[k]))}`).join('&');
+  return createHmac('sha1', secret).update(base, 'utf8').digest('base64');
+}
+
+const xfyunRandom = () => Array.from({ length: 16 }, () => 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789'[Math.floor(Math.random() * 62)]).join('');
 
 /** @param {typeof fetch} [fetchImpl] */
 export function createXfyunProvider(fetchImpl = fetch) {
-  const signa = (/** @type {string} */ appId, /** @type {string} */ secretKey, /** @type {string} */ ts) => createHmac('sha1', secretKey).update(createHash('md5').update(`${appId}${ts}`).digest('hex')).digest('base64');
-  const call = async (/** @type {string} */ base, /** @type {string} */ path, /** @type {Record<string, string>} */ params, signal) => {
-    const res = await fetchImpl(`${base}/api/${path}`, { method: 'POST', signal, headers: { 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8' }, body: new URLSearchParams(params).toString() });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok || data.ok !== 0) throw new SttError('provider/request-failed', `讯飞 ${path} 失败 (${data.err_no ?? res.status}): ${data.failed ?? ''}`, { details: data });
-    return data;
-  };
   return {
-    id: 'xfyun', label: '讯飞长语音', path: 'A1', input: 'direct', diarizes: true, cloud: true, accepts: ['.wav', '.flac', '.opus', '.m4a', '.mp3'],
+    id: 'xfyun', label: '讯飞录音转写', path: 'A1', input: 'url', diarizes: true, cloud: true, accepts: UPLOAD_AUDIO_FORMATS,
     async transcribe(o) {
       const cfg = o.config.providers.xfyun;
       const appId = await requireCredential(o, 'xfyun/appId', '讯飞');
-      const secretKey = await requireCredential(o, 'xfyun/secretKey', '讯飞');
-      const base = (cfg.baseUrl ?? 'https://raasr.xfyun.cn').replace(/\/$/, '');
-      assertHttpsBaseUrl(base, 'xfyun');
-      const file = o.upload?.filePath ?? o.inputPath;
-      const s = await stat(file);
-      const sliceSize = 10 * 1024 * 1024;
-      const sliceNum = Math.max(1, Math.ceil(s.size / sliceSize));
+      const accessKeyId = await requireCredential(o, 'xfyun/accessKeyId', '讯飞');
+      const accessKeySecret = await requireCredential(o, 'xfyun/accessKeySecret', '讯飞');
+      const baseUrl = stripTrailingSlash(cfg.baseUrl ?? 'https://office-api-ist-dx.iflyaisol.com');
+      assertHttpsBaseUrl(baseUrl, 'xfyun');
       const numSpeakers = numSpeakersOf(o);
-      const diarized = o.job.request.diarization !== false;
-      const auth = () => { const ts = String(Math.floor(Date.now() / 1000)); return { app_id: appId, ts, signa: signa(appId, secretKey, ts) }; };
-      await o.onPhase('transcribing', { detail: 'uploading to ASR' });
-      const prepared = await call(base, 'prepare', {
-        ...auth(), file_len: String(s.size), file_name: o.upload?.fileName ?? o.input.name, slice_num: String(sliceNum), lfasr_type: '0',
-        has_participle: 'false', has_smooth: 'true', ...(diarized ? { has_seperate: 'true', speaker_number: String(numSpeakers ?? 0) } : {}),
-        ...(cfg.roleType ? { role_type: String(cfg.roleType) } : {}),
-        ...(o.job.request.language ? { language: o.job.request.language } : {}),
-        ...(Object.keys(o.job.request.hotwords ?? {}).length ? { hotWord: Object.keys(o.job.request.hotwords).slice(0, 200).join('|') } : {}),
-      }, o.signal);
-      const taskId = prepared.data;
-      // Slice-by-slice disk reads: the file can be gigabytes, so only one 10 MB slice lives in memory.
-      const fh = await open(file, 'r');
-      try {
-        for (let i = 0; i < sliceNum; i++) {
-        o.signal.throwIfAborted();
-        const slice = Buffer.alloc(Math.min(sliceSize, s.size - i * sliceSize));
-        const { bytesRead } = await fh.read(slice, 0, slice.length, i * sliceSize);
-        if (bytesRead !== slice.length) throw new SttError('upload/failed', `audio file truncated mid-upload: read ${bytesRead} of ${slice.length} bytes`);
-        const form = new FormData();
-        for (const [k, v] of Object.entries(auth())) form.set(k, v);
-        form.set('task_id', taskId);
-        form.set('slice_id', sliceId(i));
-        form.set('content', new Blob([slice], { type: 'application/octet-stream' }), 'slice');
-        const res = await fetchImpl(`${base}/api/upload`, { method: 'POST', body: form, signal: o.signal });
+      const rand = xfyunRandom();
+      // fileSize signs the upload request. The size rides on the upload record — stat'ed once in
+      // the pipeline, next to the very file that was uploaded — instead of re-stat'ing here where
+      // the file could have been replaced or removed between upload and sign. A record without a
+      // usable size must fail before any HTTP call, never sign a bogus value.
+      const fileSize = o.upload.size;
+      if (!Number.isInteger(fileSize) || fileSize < 0) throw new SttError('upload/failed', `the audio file size is unknown: ${o.inputPath}`);
+      const uploadParams = {
+        appId, accessKeyId, dateTime: xfyunDateTime(), signatureRandom: rand,
+        fileSize: String(fileSize), fileName: o.upload.fileName ?? 'audio.wav',
+        durationCheckDisable: 'true', language: cfg.language ?? 'autodialect',
+        audioMode: 'urlLink', audioUrl: o.upload.url,
+        ...(o.job.request.diarization !== false ? { roleType: '1' } : {}), // role separation follows the job's diarization toggle
+        ...(numSpeakers ? { roleNum: String(numSpeakers) } : {}),
+      };
+      const call = async (/** @type {string} */ path, /** @type {Record<string, string>} */ params, /** @type {string | undefined} */ body, /** @type {string} */ contentType) => {
+        const res = await fetchImpl(`${baseUrl}${path}?${Object.keys(params).sort().map((k) => `${k}=${encodeURIComponent(params[k])}`).join('&')}`, {
+          method: 'POST', headers: { 'Content-Type': contentType, signature: xfyunSignature(params, accessKeySecret) }, body, signal: o.signal,
+        });
+        if (!res.ok) throw await httpError(res, 'Xfyun');
         const data = await res.json().catch(() => ({}));
-        if (!res.ok || data.ok !== 0) throw new SttError('provider/request-failed', `讯飞 upload 失败 (${data.err_no ?? res.status}): ${data.failed ?? ''}`, { details: data });
-        void o.onProgress(0.05 + 0.2 * ((i + 1) / sliceNum), { upload: true });
-        }
-      } finally {
-        await fh.close();
-      }
-      await call(base, 'merge', { ...auth(), task_id: taskId }, o.signal);
-      const ticker = progressTicker(o.onProgress, () => o.startedAt);
+        if (String(data.code) !== '000000') throw new SttError(/签名|signature|密钥|auth/i.test(String(data.descInfo)) ? 'provider/auth-failed' : 'provider/request-failed', `Xfyun${path === '/v2/upload' ? ' upload' : ''} failed (${data.code}): ${data.descInfo ?? ''}`, { details: data });
+        return data;
+      };
+      await o.onPhase('transcribing', { detail: 'uploading to ASR' });
+      const uploaded = await call('/v2/upload', uploadParams, undefined, 'application/octet-stream');
+      const orderId = uploaded.content?.orderId;
+      if (!orderId) throw new SttError('provider/request-failed', 'Xfyun upload returned no orderId', { details: uploaded });
       const { deadline, minutes } = pollDeadline(o);
-      for (;;) {
-        await ticker(o.media.durationSeconds);
-        await sleep(o.config.providers.xfyun.pollSeconds ?? 15, o.signal);
-        if (Date.now() > deadline) throw new SttError('provider/timeout', `讯飞任务 ${minutes} 分钟内未完成`, { retryable: true });
-        const progress = await call(base, 'getProgress', { ...auth(), task_id: taskId }, o.signal);
-        const status = (await jsonBody(progress.data ?? '{}', '讯飞 getProgress')).status;
-        if (status === 9) break;
-        if ([1, 2, 3, 4, 5, 6].includes(status)) continue;
-        throw new SttError('provider/request-failed', `讯飞任务失败 (status ${status}): ${progress.data ?? ''}`, { details: { status } });
-      }
-      const result = await call(base, 'getResult', { ...auth(), task_id: taskId }, o.signal);
-      const items = await jsonBody(result.data ?? '[]', '讯飞 getResult');
-      const segments = items.map((it) => ({ start: Number(it.bg) / 1000, end: Number(it.ed) / 1000, text: String(it.onebest ?? '').trim(), ...(diarized && it.speaker && it.speaker !== '0' ? { speaker: `spk_${Number(it.speaker) - 1}` } : {}) })).filter((x) => x.text);
-      return { segments, provider: 'xfyun', model: 'lfasr', language: o.job.request.language ?? 'cn', path: diarized ? 'A1' : 'A2', raw: o.config.debug ? items : undefined };
+      return pollUntil(o, { what: '讯飞', pollSeconds: cfg.pollSeconds ?? 15, deadline, minutes }, async () => {
+        const data = await call('/v2/getResult', { accessKeyId, dateTime: xfyunDateTime(), signatureRandom: rand, orderId, resultType: 'transfer' }, '{}', 'application/json');
+        const order = data.content?.orderInfo;
+        const st = Number(order?.status); // docs type status as an integer; tolerate string quoting rather than poll to the deadline
+        if (st === -1) return { error: new SttError('provider/request-failed', `讯飞任务失败 (failType ${order?.failType}): ${data.descInfo ?? ''}`, { details: order }) };
+        if (st !== 4) return undefined;
+        let lattice = [];
+        try { lattice = JSON.parse(String(data.content?.orderResult ?? ''))?.lattice ?? []; } catch { /* malformed orderResult → surface it below */ }
+        // Docs say json_1best is a JSON string, but the live API returns it already parsed — accept both.
+        const segments = lattice.map((/** @type {any} */ x) => {
+          const raw = x.json_1best;
+          try { return (typeof raw === 'string' ? JSON.parse(raw) : raw)?.st ?? null; } catch { return null; }
+        })
+          .filter(Boolean)
+          .map((/** @type {any} */ st) => ({
+            start: Number(st.bg) / 1000, end: Number(st.ed) / 1000,
+            text: (st.rt ?? []).flatMap((/** @type {any} */ rt) => rt.ws ?? []).flatMap((/** @type {any} */ w) => w.cw ?? []).filter((/** @type {any} */ c) => c.wp !== 'g').map((/** @type {any} */ c) => String(c.w ?? '')).join('').trim(),
+            ...(st.rl != null && Number(st.rl) > 0 ? { speaker: `spk_${Number(st.rl) - 1}` } : {}),
+          })).filter((/** @type {{ text: string }} */ s) => s.text);
+        if (!segments.length) {
+          // A finished task with no text means our lattice parsing missed the vendor's shape —
+          // fail loudly with a preview instead of silently returning an empty transcript.
+          const preview = String(data.content?.orderResult ?? '').slice(0, 300);
+          return { error: new SttError('provider/request-failed', `讯飞任务完成但没有可解析的文字 (orderResult 预览: ${preview || '空'})`, { details: data.content?.orderInfo ?? order }) };
+        }
+        return { value: { segments, provider: 'xfyun', model: 'lfasr-llm', language: 'auto', ...diarizationMeta(segments, 'xfyun'), raw: o.config.debug ? data : undefined } };
+      });
     },
   };
 }
 
-/** slice_id generator from the official demo: 'aaaaaaaaaa', 'aaaaaaaaab', 'aaaaaaaaac', … @param {number} i zero-based */
-function sliceId(i) {
-  const chars = 'aaaaaaaaa`'.split('');
-  for (let n = 0; n <= i; n++) {
-    let j = chars.length - 1;
-    while (j >= 0) {
-      if (chars[j] !== 'z') { chars[j] = String.fromCharCode(chars[j].charCodeAt(0) + 1); break; }
-      chars[j] = 'a'; j--;
-    }
-  }
-  return chars.join('');
+/* ------------------------------------------------------------------------------------------------ */
+/* Tencent Cloud ASR (录音文件识别, API 3.0): CreateRecTask → poll DescribeTaskStatus                  */
+/* ------------------------------------------------------------------------------------------------ */
+
+const TENCENT_HOST = 'asr.tencentcloudapi.com';
+const TENCENT_VERSION = '2019-06-14';
+const TENCENT_CONTENT_TYPE = 'application/json; charset=utf-8';
+const TENCENT_SIGNED_HEADERS = 'content-type;host;x-tc-action;x-tc-timestamp;x-tc-version';
+
+/**
+ * TC3-HMAC-SHA256 signature (Tencent Cloud API 3.0). Derives the UTC date from the timestamp and
+ * walks the documented key chain: TC3+SecretKey → date → service → "tc3_request" → StringToSign.
+ * @param {{ secretId: string, secretKey: string, timestamp: number, payload: string, action: string,
+ *           service?: string, host?: string }} p
+ * @returns {string} the full Authorization header value
+ */
+export function tc3Sign({ secretId, secretKey, timestamp, payload, action, service = 'asr', host = TENCENT_HOST }) {
+  const date = new Date(timestamp * 1000).toISOString().slice(0, 10);
+  // Official TC3 canonical format: every header line ends with \n, so a blank line precedes SignedHeaders.
+  const canonical = ['POST', '/', '', `content-type:${TENCENT_CONTENT_TYPE}\nhost:${host}\nx-tc-action:${action.toLowerCase()}\nx-tc-timestamp:${timestamp}\nx-tc-version:${TENCENT_VERSION}\n`, TENCENT_SIGNED_HEADERS, createHash('sha256').update(payload).digest('hex')].join('\n');
+  const stringToSign = ['TC3-HMAC-SHA256', String(timestamp), `${date}/${service}/tc3_request`, createHash('sha256').update(canonical).digest('hex')].join('\n');
+  let key = createHmac('sha256', `TC3${secretKey}`).update(date).digest();
+  key = createHmac('sha256', key).update(service).digest();
+  key = createHmac('sha256', key).update('tc3_request').digest();
+  const signature = createHmac('sha256', key).update(stringToSign).digest('hex');
+  return `TC3-HMAC-SHA256 Credential=${secretId}/${date}/${service}/tc3_request, SignedHeaders=${TENCENT_SIGNED_HEADERS}, Signature=${signature}`;
+}
+
+/** @param {typeof fetch} [fetchImpl] */
+export function createTencentProvider(fetchImpl = fetch) {
+  return {
+    id: 'tencent', label: '腾讯云 ASR', path: 'A1', input: 'url', diarizes: true, cloud: true, accepts: UPLOAD_AUDIO_FORMATS,
+    async transcribe(o) {
+      const cfg = o.config.providers.tencent;
+      const secretId = await requireCredential(o, 'tencent/secretId', '腾讯云');
+      const secretKey = await requireCredential(o, 'tencent/secretKey', '腾讯云');
+      const baseUrl = stripTrailingSlash(cfg.baseUrl ?? `https://${TENCENT_HOST}`);
+      assertHttpsBaseUrl(baseUrl, 'tencent');
+      // The TC3 canonical request's host line must name the host the request actually hits, or a
+      // custom baseUrl (gateway/proxy) produces a signature the endpoint rejects.
+      const host = new URL(`${baseUrl}/`).host;
+      const region = 'ap-shanghai'; // ASR is a global service; Region is not a user-visible setting.
+      /** One signed API-3.0 call; unwraps the {Response:{…}} envelope, throwing on Error. */
+      const call = async (/** @type {string} */ action, /** @type {any} */ body) => {
+        const timestamp = Math.floor(Date.now() / 1000);
+        const payload = JSON.stringify(body);
+        const res = await fetchImpl(`${baseUrl}/`, {
+          method: 'POST', signal: o.signal, body: payload,
+          headers: {
+            'Content-Type': TENCENT_CONTENT_TYPE,
+            'X-TC-Action': action, 'X-TC-Version': TENCENT_VERSION, 'X-TC-Timestamp': String(timestamp), 'X-TC-Region': region,
+            Authorization: tc3Sign({ secretId, secretKey, timestamp, payload, action, host }),
+          },
+        });
+        const data = await res.json().catch(() => ({}));
+        if (data?.Response?.Error) {
+          if (data.Response.Error.Code === 'FailedOperation.UserHasNoAmount') {
+            throw new SttError('provider/quota', '腾讯云资源包已用尽：可改用有免费额度的通用引擎（如 16k_zh）。', { details: data.Response });
+          }
+          throw new SttError('provider/request-failed', `Tencent ${action} failed: ${data.Response.Error.Code} ${data.Response.Error.Message}`, { details: data.Response });
+        }
+        if (!res.ok) throw await httpError(res, `Tencent ${action}`);
+        return data.Response;
+      };
+      const engineType = o.job.request.model ?? cfg.engineType;
+      const numSpeakers = numSpeakersOf(o);
+      const diarized = o.job.request.diarization !== false;
+      await o.onPhase('transcribing', { detail: 'uploading to ASR' });
+      const submitted = await call('CreateRecTask', {
+        EngineModelType: engineType, ChannelNum: 1, ResTextFormat: 3, SourceType: 0, Url: o.upload.url,
+        ...(diarized ? { SpeakerDiarization: 1, ...(numSpeakers ? { SpeakerNumber: Math.min(10, numSpeakers) } : {}) } : { SpeakerDiarization: 0 }), // API accepts 1–10 only
+      });
+      const taskId = submitted?.Data?.TaskId;
+      if (!taskId) throw new SttError('provider/request-failed', 'Tencent CreateRecTask returned no TaskId', { details: submitted });
+      const { deadline, minutes } = pollDeadline(o);
+      return pollUntil(o, { what: '腾讯云', pollSeconds: cfg.pollSeconds ?? 5, deadline, minutes }, async () => {
+        const data = (await call('DescribeTaskStatus', { TaskId: taskId })).Data;
+        if (data?.Status === 2) {
+          const detail = data.ResultDetail ?? [];
+          const segments = detail.map((/** @type {any} */ s) => ({
+            start: Number(s.StartMs) / 1000, end: Number(s.EndMs) / 1000, text: String(s.FinalSentence ?? '').trim(),
+            ...(s.SpeakerId != null && diarized ? { speaker: `spk_${s.SpeakerId}` } : {}),
+          })).filter((/** @type {any} */ s) => s.text);
+          wholeTextFallback(segments, data.Result, o.media.durationSeconds);
+          return { value: { segments, provider: 'tencent', model: engineType, language: o.job.request.language ?? 'zh', ...diarizationMeta(segments, 'tencent'), raw: o.config.debug ? data : undefined } };
+        }
+        if (data?.Status === 3) return { error: new SttError('provider/request-failed', `Tencent task failed: ${data.Msg ?? 'unknown error'}`, { details: data }) };
+        return undefined;
+      });
+    },
+  };
 }

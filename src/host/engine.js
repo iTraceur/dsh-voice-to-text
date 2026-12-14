@@ -46,9 +46,13 @@ export class EngineClient {
     this.state = 'stopped';
   }
 
-  /** @returns {{ state: string, port?: number }} */
+  /** @returns {{ state: string, busy?: boolean, port?: number }} */
   status() {
-    return { state: this.state, ...(this.ready ? { port: this.ready.port } : {}) };
+    return {
+      state: this.state,
+      ...(this.state === 'ready' ? { busy: this.activeRequests > 0 } : {}),
+      ...(this.ready ? { port: this.ready.port } : {}),
+    };
   }
 
   /**

@@ -2,15 +2,17 @@
  * Job pipeline: probing → decoding → (diarization) → transcription → merging → exporting. Every
  * phase updates the job record through the store and notifies the change sink.
  */
-import { mkdir, open, readFile, rm, stat } from 'node:fs/promises';
-import { basename, dirname, extname, join } from 'node:path';
-import { alignSegmentsToTurns, dropEmpty, filterHallucinations, renumberSpeakers, smoothTimestamps } from '../shared/align.js';
-import { render } from '../shared/formats.js';
+import { readFile, rm, stat } from 'node:fs/promises';
+import { basename, extname, join } from 'node:path';
+import { alignSegmentsToTurns, dropEmpty, filterHallucinations, groupSpeakerTurns, mergeAdjacentSentences, renumberSpeakers, smoothTimestamps, splitSentencesAtGaps, withConfidence } from '../shared/align.js';
+import { REJUDGE_MIN_SECONDS, rejudgeSegmentsByEmbedding } from '../shared/speaker-refine.js';
+import { sentencesFromWords } from '../shared/align.js';
 import { buildTranscript, refreshTranscript } from '../shared/transcript.js';
+import { TERMINAL_STATES } from '../shared/constants.js';
 import { decodeToWav, probeMedia } from './ffmpeg.js';
 import { SttError, toSttError } from './errors.js';
 import { chooseUploaders } from './uploaders.js';
-import { localDiarize, writeAtomic } from './providers/local-common.js';
+import { embedSpans, localDiarize, resolveEmbeddingModel, writeAtomic } from './providers/local-common.js';
 
 /** Phase → [from, to] share of the whole job, in percent. */
 export const PHASE_RANGE = {
@@ -86,7 +88,13 @@ export class Pipeline {
   }
 
   async set(jobId, phase, percent, detail) {
-    const record = await this.store.update(jobId, (r) => ({ ...r, state: phase, progress: { phase, percent, ...detail } }));
+    const record = await this.store.update(jobId, (r) => {
+      // Checked inside the write chain: a terminal state (cancel finishing between the upload
+      // stream's tail onProgress calls and this update) must not be overwritten by a late
+      // progress write — the upload pipe keeps emitting briefly after abort.
+      if (TERMINAL_STATES.includes(r.state)) return r;
+      return { ...r, state: phase, progress: { phase, percent, ...detail } };
+    });
     this.onChange(record);
     return record;
   }
@@ -158,7 +166,7 @@ export class Pipeline {
         if (provider.input === 'url') {
           await this.enter(jobId, 'uploading', timings);
           upload = job.input.source === 'url' && job.input.url
-            ? { url: job.input.url, fileName: job.input.name, cleanup: async () => {} }
+            ? { url: job.input.url, fileName: job.input.name, size: (await stat(input)).size, cleanup: async () => {} }
             : await this.uploadInput(job, provider, input, wavPath, signal);
           mark();
         }
@@ -166,14 +174,26 @@ export class Pipeline {
 
         await this.enter(jobId, 'transcribing', timings, turns.length > 0 ? { speakers: countSpeakers(turns) } : {});
         output = await provider.transcribe({ ...options, turns, vadSpans, upload });
+        if (this.config.debug && output?.raw != null) {
+          // Debug evidence only: a write failure must not fail the transcription itself.
+          await writeAtomic(this.store.file(jobId, 'provider-response.json'), JSON.stringify(output.raw, null, 2)).catch(() => {});
+        }
         mark();
       } finally {
         await upload?.cleanup?.().catch(() => {});
       }
 
       await this.enter(jobId, 'merging', timings);
-      const segments = this.merge(output.segments, turns, output.path);
+      let segments = this.merge(output.segments, turns, output.path, provider);
       mark();
+
+      // Sentence-level voiceprint re-judgement: turn windows straddle real speaker turns, so
+      // labels derived from them mis-assign whole sentences near the boundaries. Runs for cloud
+      // diarisation too — vendor labels get the same review, and a requested speaker count is
+      // enforced here (vendors ignore it).
+      if (turns.length > 0 || output.diarization) {
+        segments = await this.rejudgeAndGroup(jobId, segments, { ...diarizationParams(job, this.config), language: job.request.language }, signal, mark);
+      }
 
       await this.enter(jobId, 'exporting', timings);
       const transcript = buildTranscript({
@@ -212,7 +232,7 @@ export class Pipeline {
           ...r,
           state: cancelled ? 'cancelled' : 'failed',
           progress: { phase: cancelled ? 'cancelled' : 'failed', percent: r.progress?.percent ?? 0 },
-          error: { code: err.code, message: err.message, ...(err.details ? { details: err.details } : {}) },
+          error: { code: err.code, message: err.message, ...(err.details && Object.keys(err.details).length ? { details: err.details } : {}) },
           timings,
         };
       });
@@ -252,13 +272,85 @@ export class Pipeline {
     return media;
   }
 
-  /** Merge raw provider segments into the final list. @param {any[]} raw @param {any[]} turns @param {'A'|'A1'|'A2'|'B'|undefined} path */
-  merge(raw, turns, path) {
+  /**
+   * Re-embed every sentence and let per-speaker centroids re-judge the labels (see
+   * rejudgeSegmentsByEmbedding in shared/speaker-refine.js). Fetches the embedding model and
+   * calls the worker /embed endpoint; callers wrap this in try/catch — a failure keeps the
+   * incoming labels.
+   */
+  async rejudgeSegmentSpeakers(jobId, segments, { language, embedding, numSpeakers, maxSpeakers, signal }) {
+    // Re-cut each segment at sentence-end marks first (jobs written before the native-
+    // punctuation flush fix have whole units stuck to one speaker; re-splitting lets the
+    // per-sentence re-judgement actually move the boundary sentence). Desynced text/words
+    // fall back to the untouched segment inside sentencesFromWords.
+    /** @type {typeof segments} */
+    const recut = [];
+    for (const s of segments) {
+      if (!Array.isArray(s.words) || s.words.length < 4 || !s.text) { recut.push(s); continue; }
+      const parts = sentencesFromWords(s.words, s.text);
+      if (parts.length <= 1) { recut.push(s); continue; }
+      for (const p of parts) {
+        recut.push({ ...s, start: p.start, end: p.end, text: p.text, words: p.words, speakerConfidence: undefined });
+      }
+    }
+    // Only long-enough sentences can be re-judged (rejudgeSegmentsByEmbedding's minSeconds); skip
+    // the model download when there is nothing it could score. Spans still go out in full — the
+    // embedding list arrives parallel to `recut`, so the index math can never desync.
+    if (recut.filter((s) => s.end - s.start >= REJUDGE_MIN_SECONDS).length < 2) return segments;
+    const { embModel } = await resolveEmbeddingModel(this.models, { embedding, language, config: this.config, signal });
+    const e = await embedSpans(this.engine, embModel, this.store.file(jobId, 'audio-16k.wav'), recut.map((s) => ({ start: s.start, end: s.end })), this.config.threads, signal);
+    return rejudgeSegmentsByEmbedding(recut, e.embeddings ?? [], { numSpeakers, maxSpeakers });
+  }
+
+  /** Diagnostics land next to the job; gated on config.debug like provider-response.json. */
+  async logDiarizeDebug(jobId, payload) {
+    if (!this.config.debug) return;
+    await writeAtomic(this.store.file(jobId, 'diarize-debug.json'), JSON.stringify(payload, null, 2));
+  }
+
+  /**
+   * Sentence-level voiceprint re-judgement, then turn grouping — shared by the transcribe main
+   * path and re-diarization: the (re-run's) turns feed the initial labels, then each sentence's
+   * own voiceprint gets the final say. Pure refinement: any failure keeps the incoming labels
+   * and lands the cause in diarize-debug.json instead of failing the job.
+   */
+  async rejudgeAndGroup(/** @type {string} */ jobId, /** @type {any[]} */ segments, /** @type {any} */ dParams, /** @type {AbortSignal|undefined} */ signal, /** @type {(() => void) | undefined} */ mark) {
+    try {
+      const refined = await this.rejudgeSegmentSpeakers(jobId, segments, { language: dParams.language, embedding: dParams.embedding, numSpeakers: dParams.numSpeakers, maxSpeakers: dParams.maxSpeakers, signal });
+      // With corrected labels in place, fuse caption fragments into readable turn blocks.
+      const grouped = groupSpeakerTurns(refined);
+      // Success leaves evidence too: an empty file here means the step ran but produced nothing.
+      await this.logDiarizeDebug(jobId, { ok: true, at: new Date().toISOString(), blocks: grouped.length, speakers: [...new Set(grouped.map((s) => s.speaker))].length });
+      mark?.();
+      return grouped;
+    } catch (err) {
+      const te = toSttError(err, 'internal');
+      this.log(`job ${jobId}: sentence-level speaker re-judgement skipped: ${te.message}`);
+      // The host log is not always reachable; land the failure next to the job so a support
+      // session can read the real cause instead of guessing.
+      await this.logDiarizeDebug(jobId, { ok: false, at: new Date().toISOString(), code: te.code, message: te.message, stack: String(err.stack ?? '').split('\n').slice(0, 6) }).catch(() => {});
+      return segments;
+    }
+  }
+
+  /** Merge raw provider segments into the final list. @param {any[]} raw @param {any[]} turns @param {'A'|'A1'|'A2'|'B'|undefined} path @param {{ fragmentGapSeconds?: number }} [provider] */
+  merge(raw, turns, path, { fragmentGapSeconds } = {}) {
     let segments = raw.map((s) => ({ ...s }));
     if (path !== 'A' && path !== 'A1' && turns.length > 0) segments = alignSegmentsToTurns(segments, turns);
     segments = filterHallucinations(segments, { phrases: this.config.filters.hallucinationPhrases, repeatLimit: this.config.filters.repeatLimit });
     segments = smoothTimestamps(segments);
     segments = dropEmpty(segments);
+    // A long pause inside a punctuated sentence usually marks a speaker handoff the ASR glued
+    // together; split there so the voiceprint re-judgement can give the tail its real owner.
+    segments = splitSentencesAtGaps(segments, { gapSeconds: 1.0 });
+    // VAD cutting shreds sentences on every pause; restore sentence integrity before renumbering.
+    // Cloud caption-style output (A1) arrives in comma fragments with wider gaps between them, so
+    // the merge threshold relaxes there by the provider's `fragmentGapSeconds` capability.
+    const merging = this.config.merging ?? {};
+    if (merging.enabled !== false) {
+      const gapSeconds = path === 'A1' ? Math.max(merging.gapSeconds ?? 0.8, fragmentGapSeconds ?? 1.2) : merging.gapSeconds ?? 0.8;
+      segments = mergeAdjacentSentences(segments, { ...merging, gapSeconds });
+    }
     // Speakers → `spk_0..` in order of first appearance; unlabelled segments share one speaker.
     const labelled = segments.map((s) => ({ ...s, speaker: s.speaker || 'spk_?' }));
     const { renumber } = renumberSpeakers(labelled);
@@ -291,14 +383,14 @@ export class Pipeline {
     for (const [index, relay] of candidates.entries()) {
       const last = index === candidates.length - 1;
       try {
-        const upload = await relay.uploader.upload(file, job.id, fileName, (sent) => { void this.progress(job.id, 'uploading', size ? sent / size : 0).catch(() => {}); });
+        const upload = await relay.uploader.upload(file, job.id, fileName, (sent) => { void this.progress(job.id, 'uploading', size ? sent / size : 0).catch(() => {}); }, signal);
         this.log(`job ${job.id}: uploaded ${size} bytes via ${relay.kind}${upload.key ? ` (key ${upload.key})` : ''}`);
-        return { ...upload, fileName };
+        return { ...upload, fileName, size };
       } catch (/** @type {any} */ e) {
         signal.throwIfAborted();
         if (e?.code === 'job/cancelled' || last) {
           if (!last) failures.push(`${relay.kind}: ${e?.message ?? e}`);
-          e.details = { ...(e.details ?? {}), relays: [...failures, `${relay.kind}`] };
+          if (e?.code !== 'job/cancelled') e.details = { ...(e.details ?? {}), relays: [...failures, `${relay.kind}`] };
           throw e;
         }
         failures.push(`${relay.kind}: ${e?.message ?? e}`);
@@ -311,32 +403,18 @@ export class Pipeline {
   }
 
   /**
-   * Render every requested format, persist `transcript.json` and the alignment inputs needed for
-   * re-diarisation.
+   * Persist `transcript.json` and the alignment inputs needed for re-diarisation. Format files are
+   * never written here: download and preview render on demand from transcript.json, so exports
+   * always reflect the current settings instead of a snapshot frozen at completion time.
    */
   async export(job, transcript, turns, vadSpans, output) {
     const jobDir = this.store.dir(job.id);
-    const formats = job.request.formats?.length ? job.request.formats : this.config.output.formats;
-    const base = basename(job.input.name || 'transcript').replace(/\.[^.]+$/, '') || 'transcript';
-    const outDir = job.request.outputDir || this.config.output.dir || join(this.dataRoot, 'transcripts');
-    await mkdir(outDir, { recursive: true });
-    /** @type {{ format: string, path: string }[]} */
-    const outputs = [];
-    for (const format of formats) {
-      const text = render(format, transcript, this.renderOptions());
-      const target = await uniqueTarget(join(outDir, `${base}.${format}`));
-      await writeAtomic(target, text);
-      await writeAtomic(join(jobDir, `transcript.${format}`), text);
-      outputs.push({ format, path: target });
-    }
     await writeAtomic(join(jobDir, 'transcript.json'), JSON.stringify(transcript, null, 2));
     if (turns.length > 0 || vadSpans.length > 0) {
       await writeAtomic(join(jobDir, 'alignment.json'), JSON.stringify({ path: output.path ?? 'A', turns, vadSpans, unitSpeakers: output.unitSpeakers ?? [] }));
     }
     return {
       transcriptPath: join(jobDir, 'transcript.json'),
-      outputs,
-      outputDir: outDir,
       durationSeconds: transcript.input.durationSeconds,
       segments: transcript.segments.length,
       speakers: transcript.speakers.length,
@@ -376,21 +454,28 @@ export class Pipeline {
       const provider = this.providers.get(job.provider);
       if (!provider) throw new SttError('provider/unknown', `no provider named "${job.provider}"`);
       await this.phase(job.id, 'diarizing');
+      const dParams = { ...diarizationParams(job, this.config), ...params };
       const d = await localDiarize({
         job, wavPath, signal, config: this.config, engine: this.engine, models: this.models, secrets: this.secrets,
         onProgress: (ratio, extra) => this.progress(job.id, 'diarizing', ratio, extra), onPhase: (phase, extra) => this.phase(job.id, phase, extra),
         language: job.request.language,
-      }, { ...diarizationParams(job, this.config), ...params });
+      }, dParams);
       const turns = d.turns;
       let segments = transcript.segments.map((s) => ({ ...s, ambiguous: undefined }));
       if (alignment.path === 'A') {
         // Path A segments carry their unit; re-assign each unit's speaker from the new turns.
-        const unitSpeakers = alignment.unitSpeakers.map((u) => speakerForSpan(u, turns));
-        segments = segments.map((s) => ({ ...s, speaker: unitSpeakers[s.unit] !== undefined ? unitSpeakers[s.unit] : speakerForSpan(s, turns) }));
+        const unitSpeakerTurns = alignment.unitSpeakers.map((u) => speakerForSpan(u, turns));
+        segments = segments.map((s) => {
+          const pick = unitSpeakerTurns[s.unit] ?? speakerForSpan(s, turns);
+          return { ...s, speaker: pick.speaker, ...withConfidence(pick) };
+        });
       } else {
         segments = alignSegmentsToTurns(segments, turns);
       }
       segments = segments.map((s, i) => ({ ...s, id: i + 1 }));
+      // Same sentence-level re-judgement as the main path: the re-run's turns feed the initial
+      // labels, then each sentence's own voiceprint gets the final say.
+      segments = await this.rejudgeAndGroup(job.id, segments, { ...dParams, language: job.request.language }, signal);
       const next = refreshTranscript({
         ...transcript, segments,
         diarization: { method: 'pyannote-seg-3-0', embedding: params.embedding ?? this.config.diarization.embeddingModel, threshold: params.threshold ?? this.config.diarization.threshold, numSpeakers: params.numSpeakers ?? null },
@@ -448,19 +533,128 @@ export class Pipeline {
     return { record, transcript: next };
   }
 
-  /** @param {any} job @param {any} transcript */
+  /** Manually reassign whole segments to a speaker (`[{ id, speaker }]`) — the per-sentence
+   *  correction for diarization mistakes. Unlike rediarize this is authoritative: the stored
+   *  `speakerConfidence` is dropped on edited segments (a human decision has no confidence).
+   *  Validation and application live in the module-level helpers (`validateChanges`,
+   *  `applyMerges` → `applySplits` → `applyReassigns`, in that order).
+   *  @param {string | any} jobOrId @param {{ id: number, speaker: string }[]} changes */
+  async reassignSegmentSpeakers(jobOrId, changes) {
+    const job = typeof jobOrId === 'string' ? await this.store.get(jobOrId) : jobOrId;
+    if (!job) throw new SttError('job/not-found', 'job not found');
+    if (!Array.isArray(changes) || changes.length === 0) throw new SttError('job/invalid-state', 'no segment changes given');
+    const transcript = await parseStoredJson(this.store.file(job.id, 'transcript.json'), 'transcript.json');
+    const byId = validateChanges(transcript, changes);
+    const segments = applyReassigns(applySplits(applyMerges(transcript.segments, changes), changes), byId);
+    const next = refreshTranscript({ ...transcript, segments });
+    await this.persist(job, next);
+    const record = await this.store.update(job.id, (r) => ({ ...r }));
+    this.onChange(record);
+    return { record, transcript: next };
+  }
+
+  /** Persist the canonical transcript.json after a manual reassignment; exports re-render on demand. @param {any} job @param {any} transcript */
   async persist(job, transcript) {
     await writeAtomic(this.store.file(job.id, 'transcript.json'), JSON.stringify(transcript, null, 2));
-    for (const f of job.result?.outputs ?? []) {
-      const text = render(f.format, transcript, this.renderOptions());
-      await writeAtomic(f.path, text).catch(() => {});
-      await writeAtomic(this.store.file(job.id, `transcript.${f.format}`), text);
-    }
   }
 }
 
 function countSpeakers(/** @type {any[]} */ turns) {
   return new Set(turns.map((t) => t.speaker)).size;
+}
+
+/**
+ * Validate one reassign batch against the stored transcript; returns the speaker override map.
+ * Three change kinds: `{id, speaker}` reassignment, `{id, splitAt}` word-boundary split or
+ * `{id, splitChar}` character split (for engines without word timestamps), and
+ * `{mergeIds: [a, b]}` merge of adjacent segments (the split undo). A merge consumes its two
+ * segments, so any other change in the same batch that targets them would be silently dropped —
+ * the combination is rejected outright instead.
+ */
+function validateChanges(/** @type {any} */ transcript, /** @type {any[]} */ changes) {
+  const invalid = (/** @type {string} */ msg) => new SttError('job/invalid-state', msg);
+  const knownIds = new Set(transcript.segments.map((/** @type {any} */ s) => s.id));
+  const mergedIds = new Set(changes.flatMap((/** @type {any} */ c) => (Array.isArray(c.mergeIds) ? c.mergeIds : [])));
+  const mergeSeen = new Set(); // merge targets claimed by an earlier entry of this same batch
+  const byId = new Map();
+  for (const c of changes) {
+    if (Array.isArray(c.mergeIds)) {
+      const [a, b] = c.mergeIds;
+      // Overlapping merges (two entries sharing a segment, or the same pair twice) would make
+      // applyMerges dereference a segment the earlier merge already consumed — rejected up front.
+      if (mergeSeen.has(a) || mergeSeen.has(b)) throw invalid(`segments ${a}, ${b} overlap another merge in this batch`);
+      mergeSeen.add(a);
+      mergeSeen.add(b);
+      const i = transcript.segments.findIndex((/** @type {any} */ s) => s.id === a);
+      if (i < 0 || transcript.segments[i + 1]?.id !== b) throw invalid(`merge requires adjacent segments ${a}, ${b}`);
+    } else {
+      if (!knownIds.has(c.id)) throw invalid(`unknown segment id ${c.id}`);
+      if (mergedIds.has(c.id)) throw invalid(`segment ${c.id} is merged in this batch and cannot also be split or reassigned`);
+      if (c.splitAt !== undefined) {
+        const ws = transcript.segments.find((/** @type {any} */ s) => s.id === c.id)?.words;
+        if (!Array.isArray(ws) || !Number.isInteger(c.splitAt) || c.splitAt < 1 || c.splitAt >= ws.length) throw invalid(`splitAt ${c.splitAt} out of range for segment ${c.id}`);
+      } else if (c.splitChar !== undefined) {
+        const t = transcript.segments.find((/** @type {any} */ s) => s.id === c.id)?.text;
+        const chars = typeof t === 'string' ? [...t] : undefined;
+        if (!chars || !Number.isInteger(c.splitChar) || c.splitChar < 1 || c.splitChar >= chars.length) throw invalid(`splitChar ${c.splitChar} out of range for segment ${c.id}`);
+      } else {
+        if (!transcript.speakers.some((/** @type {any} */ s) => s.id === c.speaker)) throw invalid(`unknown speaker "${c.speaker}"`);
+        byId.set(c.id, c.speaker);
+      }
+    }
+  }
+  return byId;
+}
+
+/** Merge the batch's adjacent pairs (`{mergeIds: [a, b]}`) — the split undo. */
+function applyMerges(/** @type {any[]} */ segments, /** @type {any[]} */ changes) {
+  for (const c of changes.filter((/** @type {any} */ c) => Array.isArray(c.mergeIds))) {
+    const i = segments.findIndex((/** @type {any} */ s) => s.id === c.mergeIds[0]);
+    // Defensive depth: validateChanges rejects conflicting merges up front; if a target ever
+    // vanished anyway, fail with a proper 4xx instead of dereferencing undefined.
+    if (i < 0 || !segments[i + 1]) throw new SttError('job/invalid-state', `merge target ${c.mergeIds[0]} is missing while applying the batch`);
+    const a = segments[i]; const b = segments[i + 1];
+    const merged = { id: a.id, start: a.start, end: b.end, text: a.text + b.text, speaker: a.speaker };
+    if (a.words || b.words) merged.words = [...(a.words ?? []), ...(b.words ?? [])];
+    segments = [...segments.slice(0, i), merged, ...segments.slice(i + 2)];
+  }
+  return segments;
+}
+
+/** Split segments per `{id, splitAt}` / `{id, splitChar}`; the right half gets a fresh id. */
+function applySplits(/** @type {any[]} */ segments, /** @type {any[]} */ changes) {
+  let nextId = Math.max(-1, ...segments.map((/** @type {any} */ s) => s.id)) + 1;
+  return segments.flatMap((/** @type {any} */ s) => {
+    const c = changes.find((/** @type {any} */ c) => c.id === s.id && (c.splitAt !== undefined || c.splitChar !== undefined));
+    if (!c) return [s];
+    if (c.splitChar !== undefined) {
+      // No word timestamps (subtitle-style cloud engines): split the text at a character index
+      // and interpolate the cut time linearly across the segment's own span.
+      const chars = [...s.text];
+      const cut = c.splitChar;
+      const mid = Math.round((s.start + (s.end - s.start) * (cut / chars.length)) * 100) / 100;
+      const mk = (/** @type {number} */ id, /** @type {number} */ start, /** @type {number} */ end, /** @type {string[]} */ part) =>
+        ({ id, start, end, text: part.join(''), speaker: s.speaker });
+      return [mk(s.id, s.start, mid, chars.slice(0, cut)), mk(nextId++, mid, s.end, chars.slice(cut))];
+    }
+    const ws = s.words;
+    const joinText = (/** @type {any[]} */ part) => part.map((/** @type {any} */ w) => w.w).join('');
+    const half = (/** @type {number} */ id, /** @type {number} */ start, /** @type {number} */ end, /** @type {any[]} */ part) =>
+      ({ id, start, end, text: joinText(part), speaker: s.speaker });
+    // Word timestamps can be missing (some engines emit bare words); fall back to the segment
+    // bounds so halves never end up with undefined start/end (they would render as --:--).
+    const cutEnd = ws[c.splitAt - 1].e ?? ws[c.splitAt].s ?? s.end;
+    const cutStart = ws[c.splitAt].s ?? ws[c.splitAt - 1].e ?? s.start;
+    return [half(s.id, s.start, cutEnd, ws.slice(0, c.splitAt)), half(nextId++, cutStart, s.end, ws.slice(c.splitAt))];
+  });
+}
+
+/** Apply the speaker overrides; edited segments drop their stale voiceprint confidence. */
+function applyReassigns(/** @type {any[]} */ segments, /** @type {Map<any, any>} */ byId) {
+  return segments.map((/** @type {any} */ s) => {
+    const speaker = byId.get(s.id);
+    return speaker === undefined || speaker === s.speaker ? s : { ...s, speaker, speakerConfidence: undefined };
+  });
 }
 
 export function diarizationParams(/** @type {any} */ job, /** @type {any} */ config) {
@@ -475,8 +669,12 @@ export function diarizationParams(/** @type {any} */ job, /** @type {any} */ con
     embedding: ov.embedding ?? d.embeddingModel,
     shortTurnSeconds: d.shortTurnSeconds,
   };
-  if (count && count > 0) params.numSpeakers = Math.min(count, d.maxSpeakers);
-  else if (ov.numSpeakers && ov.numSpeakers > 0) params.numSpeakers = Math.min(ov.numSpeakers, d.maxSpeakers);
+  if (count && count > 0) {
+    params.numSpeakers = Math.min(count, d.maxSpeakers);
+    // An explicit request is a hard constraint: without capping maxSpeakers the same number,
+    // over-split vendors (volcengine emits 6 classes for a 2-person meeting) stay uncorrected.
+    params.maxSpeakers = params.numSpeakers;
+  } else if (ov.numSpeakers && ov.numSpeakers > 0) params.numSpeakers = Math.min(ov.numSpeakers, d.maxSpeakers);
   return params;
 }
 
@@ -486,14 +684,15 @@ function dEmbedding(job, config) { return diarizationParams(job, config).embeddi
 /** Speaker of the turn that overlaps `span` the most, else the nearest turn's speaker in time.
  *  A plain `spk_0` fallback used to inject a phantom speaker that no turn ever mentions.
  *  @param {{start:number,end:number}} span @param {any[]} turns */
+/** @returns {{ speaker: string, speakerConfidence?: number }} */
 export function speakerForSpan(span, turns) {
   let best;
   let bestOverlap = 0;
   for (const t of turns) {
     const o = Math.min(span.end, t.end) - Math.max(span.start, t.start);
-    if (o > bestOverlap) { bestOverlap = o; best = t.speaker; }
+    if (o > bestOverlap) { bestOverlap = o; best = t; }
   }
-  if (best !== undefined) return best;
+  if (best) return { speaker: best.speaker, ...withConfidence(best) };
   const mid = (span.start + span.end) / 2;
   let nearest;
   let bestDist = Infinity;
@@ -501,7 +700,7 @@ export function speakerForSpan(span, turns) {
     const d = Math.abs((t.start + t.end) / 2 - mid);
     if (d < bestDist) { bestDist = d; nearest = t.speaker; }
   }
-  return nearest ?? 'spk_0'; // no turns at all: the single default speaker
+  return { speaker: nearest ?? 'spk_0' }; // no turns at all: the single default speaker
 }
 
 async function exists(/** @type {string} */ p) {
@@ -513,25 +712,6 @@ export async function parseStoredJson(file, what) {
   let raw;
   try { raw = await readFile(file, 'utf8'); } catch { throw new SttError('internal/error', `${what} is missing for this job`); }
   try { return JSON.parse(raw); } catch (/** @type {any} */ e) { throw new SttError('internal/error', `${what} is not valid JSON (${e?.message ?? e})`); }
-}
-
-/** Reserve a nonexistent path for an exported file via exclusive create (no TOCTOU race between
- *  concurrent jobs writing the same name). @param {string} target */
-async function uniqueTarget(target) {
-  const ext = extname(target);
-  const stem = target.slice(0, -ext.length);
-  let candidate = target;
-  for (let i = 1; i < 1000; i++) {
-    try {
-      const fh = await open(candidate, 'wx'); // exclusive create decides the winner
-      await fh.close();
-      return candidate;
-    } catch (/** @type {any} */ e) {
-      if (e?.code !== 'EEXIST') throw e;
-      candidate = `${stem}-${i + 1}${ext}`;
-    }
-  }
-  return `${stem}-${Date.now()}${ext}`;
 }
 
 export { exists as fileExists };

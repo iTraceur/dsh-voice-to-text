@@ -3,20 +3,26 @@
  * It is the single place that knows the job lifecycle; routes and tools are thin adapters over it.
  */
 import { randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { copyFile, mkdir, readdir, readFile, rm, stat } from 'node:fs/promises';
 import { basename, extname, join, resolve, sep } from 'node:path';
-import { ACTIVE_STATES, CLOUD_PROVIDERS, OUTPUT_FORMATS, PROVIDER_IDS, PROVIDER_LABELS, PROVIDER_SECRET_SCOPE, SECRET_SCOPES, TERMINAL_STATES } from '../shared/constants.js';
+import { ACTIVE_STATES, CLOUD_PROVIDERS, PROVIDER_IDS, PROVIDER_LABELS, PROVIDER_SECRET_SCOPE, SECRET_SCOPES, TERMINAL_STATES } from '../shared/constants.js';
 import { extensionOf, sanitizeFileName } from '../shared/format.js';
 import { render } from '../shared/formats.js';
-import { MODEL_CATALOG, catalogEntry, entrySize } from '../shared/models.js';
-import { SttError, toSttError } from './errors.js';
+import { DEFAULT_MODELS, MODEL_CATALOG, catalogEntry, entrySize } from '../shared/models.js';
+import { SttError, httpFailure, toSttError } from './errors.js';
 import { remuxFaststart, resolveFfmpeg } from './ffmpeg.js';
-import { playableType } from './http.js';
+import { playableType, raceTimeout } from './http.js';
+import { dashscopeBase } from './providers/cloud.js';
+import { writeAtomic } from './providers/local-common.js';
 import { createSecrets } from './secrets.js';
 import { listProviderModels } from './provider-models.js';
 import { LOCAL_PROVIDERS } from '../shared/constants.js';
 import { parseStoredJson, rediarizeRecovery } from './pipeline.js';
 import { chooseUploaders } from './uploaders.js';
+
+/** Plugin version from the package manifest, read once at startup. */
+const PLUGIN_VERSION = /** @type {string} */ (JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8')).version ?? '');
 
 const sleep = (/** @type {number} */ ms, /** @type {AbortSignal} */ signal) => new Promise((res, rej) => {
   const onAbort = () => { clearTimeout(t); rej(signal.reason ?? new Error('aborted')); };
@@ -67,10 +73,6 @@ export class SttService {
     try {
       const provider = options.provider ?? this.config.defaultProvider;
       if (!this.providers.has(provider)) throw new SttError('provider/unknown', `unknown provider "${provider}" (expected one of ${PROVIDER_IDS.join(', ')})`);
-      if (options.formats !== undefined && (!Array.isArray(options.formats) || options.formats.some((/** @type {any} */ f) => !OUTPUT_FORMATS.includes(f)))) {
-        throw new SttError('upload/invalid-file', 'formats must be a subset of md, srt, json, txt');
-      }
-      if (options.outputDir) options.outputDir = resolve(options.outputDir);
       // Refused before anything is decoded or uploaded: a cloud engine needs the user's explicit confirmation.
       if (this.providers.get(provider)?.cloud && options.cloudConsent !== true) {
         throw new SttError('provider/consent-required', 'cloud engines need an explicit confirmation that the audio may be uploaded (cloudConsent)');
@@ -210,8 +212,22 @@ export class SttService {
     }
   }
 
+  /**
+   * Guard shared by transcript-edit entry points (rename, reassign): refuse while the job is
+   * queued, running or re-splitting — the edit would be lost, or applied to a transcript a
+   * re-run is about to replace (same exclusivity rediarize enforces).
+   * @param {string} id
+   */
+  async assertEditable(id) {
+    const job = await this.get(id); // throws job/not-found
+    if (this.isActive(id) || this.pendingRedi.some((w) => w.id === id)) throw new SttError('job/busy', `job ${id} is already queued, running or re-splitting`);
+    return job;
+  }
+
   /** @param {string} id @param {Record<string,string>} names */
-  renameSpeakers(id, names) { return this.pipeline.renameSpeakers(id, names); }
+  async renameSpeakers(id, names) { await this.assertEditable(id); return this.pipeline.renameSpeakers(id, names); }
+  /** @param {string} id @param {{ id: number, speaker: string }[]} changes */
+  async reassignSegments(id, changes) { await this.assertEditable(id); return this.pipeline.reassignSegmentSpeakers(id, changes); }
   /**
    * Re-split speakers with a registered abort controller so cancel() works while it runs.
    * Re-splits share the queue's `active` slots: entry is mutually exclusive with queued or
@@ -222,13 +238,12 @@ export class SttService {
     // Validate before flipping the record to 'diarizing' (H-3): the pump path can only recover
     // a job the pipeline can reach — an unknown or still-running job would otherwise wedge in
     // diarizing forever once the record moved.
-    const job = await this.get(id); // throws job/not-found
+    const job = await this.assertEditable(id); // throws job/not-found, job/busy
     if (job.state !== 'done') throw new SttError('job/invalid-state', `re-splitting needs a finished job (state is ${job.state})`);
     // Re-split re-aligns against the stored unit alignment, which only host-side local diarisation
     // persists — cloud jobs (vendor-side speakers) have no alignment.json and would only fail after
     // the record was flipped to 'diarizing'. Refuse them here, before any state change.
-    if (!LOCAL_PROVIDERS.includes(job.provider)) throw new SttError('job/invalid-state', `re-splitting only supports local providers (whisper/paraformer), not "${job.provider}"`);
-    if (this.isActive(id) || this.pendingRedi.some((w) => w.id === id)) throw new SttError('job/busy', `job ${id} is already queued, running or re-splitting`);
+    if (!LOCAL_PROVIDERS.includes(job.provider)) throw new SttError('job/invalid-state', `re-splitting only supports local providers (whisper/paraformer/sensevoice), not "${job.provider}"`);
     const controller = new AbortController();
     // Queue the re-split behind running transcriptions (shares the same maxConcurrent slots):
     // the HTTP route 202s immediately and the client watches the job record like any
@@ -250,8 +265,7 @@ export class SttService {
   async readTranscript(id, format = 'md') {
     const job = await this.get(id);
     if (!job.result) throw new SttError('job/not-found', 'the job has no transcript yet');
-    const text = await readFile(join(this.store.dir(id), `transcript.${format}`), 'utf8').catch(() => undefined);
-    if (text !== undefined) return text;
+    // transcript.json 是唯一事实源：始终按当前代码与输出设置现场渲染，导出永远是最新结果。
     return render(format, await this.parsedTranscript(id), this.pipeline.renderOptions());
   }
 
@@ -404,8 +418,10 @@ export class SttService {
       ffmpeg, engine: await Promise.resolve(this.engine.status()).catch(() => ({ state: 'error' })),
       // upload relays the Host can use right now (keys included); the workbench words its upload notice from these
       storage: relay.storage, aliyunTemp: relay.aliyun,
-      dataRoot: this.dataRoot, jobsDir: this.store.root, outputsDir: this.config.output.dir || join(this.dataRoot, 'transcripts'),
+      dataRoot: this.dataRoot, jobsDir: this.store.root,
       threads: this.config.threads, platform: process.platform, arch: process.arch, nodeVersion: process.version,
+      // Plugin version straight from the package manifest (the Settings footer used to hard-code one).
+      version: PLUGIN_VERSION,
       activeJobs: this.active.size, queuedJobs: this.waiting.length,
     };
   }
@@ -488,18 +504,40 @@ export class SttService {
     return out;
   }
 
-  /** @param {string} id */
+  /** Configured-or-default model id shown next to a provider in the settings list. @param {string} id */
   providerModel(id) {
     const cfg = this.config.providers?.[id];
-    return id === 'whisper' ? this.config.whisperModel : id === 'paraformer' ? 'paraformer-zh-2023-09-14' : cfg?.model ?? null;
+    return id === 'whisper' ? this.config.whisperModel : DEFAULT_MODELS[id] ?? cfg?.model ?? null;
   }
 
   /** Live model list for a cloud provider; vendors without a listing endpoint answer from presets.
    * @param {string} id */
   /** @param {string} id @param {Record<string, string>} [credentials] typed-but-unsaved credential values */
-  listProviderModels(id, credentials) {
+  async listProviderModels(id, credentials) {
     if (!this.providers.has(id)) throw new SttError('provider/unknown', `unknown provider "${id}"`);
-    return listProviderModels({ id, cfg: this.config.providers?.[id], secrets: this.secrets, credentials, fetchImpl: this.pipeline.fetchImpl });
+    const t0 = Date.now();
+    try {
+      // No fetchImpl injection: production resolves through directFetch (plain node:https, hard
+      // deadline) — the harness bridge can hang past any sane deadline on vendor subdomains.
+      const r = await listProviderModels({ id, cfg: this.config.providers?.[id], secrets: this.secrets, credentials });
+      await this.logModelListDebug(id, credentials, { ok: true, elapsedMs: Date.now() - t0, fetched: r.fetched, total: r.total, source: r.source, workspace: this.config.providers?.[id]?.workspaceId ?? '' });
+      return r;
+    } catch (e) {
+      await this.logModelListDebug(id, credentials, { ok: false, elapsedMs: Date.now() - t0, code: e.code, message: String(e.message).slice(0, 300), workspace: this.config.providers?.[id]?.workspaceId ?? '' });
+      throw e;
+    }
+  }
+
+  /** Last model-list calls on disk — the one runtime side we CAN observe when the UI misbehaves. */
+  async logModelListDebug(id, credentials, result) {
+    if (!this.config.debug) return; // same gate as pipeline.logDiarizeDebug
+    try {
+      const path = join(this.dataRoot, 'model-list-debug.json');
+      let log = [];
+      try { log = JSON.parse(await readFile(path, 'utf8')); } catch { /* first entry */ }
+      log.push({ at: new Date().toISOString(), id, typedKeys: credentials ? Object.keys(credentials) : [], ...result });
+      await writeAtomic(path, JSON.stringify(log.slice(-8), null, 1));
+    } catch { /* diagnostics must never break the request */ }
   }
 
   /** Cheap connectivity check: a real authenticated call where one exists without spending quota. @param {string} id */
@@ -515,29 +553,27 @@ export class SttService {
     const fetchImpl = this.pipeline.fetchImpl;
     // Do NOT pass AbortSignal instances into the harness fetch bridge — some bridges
     // validate the realm of the signal and reject it ("signals[0] is not of type AbortSignal").
-    // Time out with a plain race instead.
-    const withTimeout = async (/** @type {Promise<any>} */ p, /** @type {number} */ ms) => {
-      let timer;
-      try {
-        return await Promise.race([p, new Promise((_, rej) => { timer = setTimeout(() => rej(new SttError('provider/request-failed', `no response within ${ms / 1000}s`, { retryable: true })), ms); })]);
-      } finally { clearTimeout(timer); }
-    };
+    // Time out with a plain race instead (shared raceTimeout).
+    const PROBE_TIMEOUT_MS = 15000;
+    const probeTimeout = (/** @type {Promise<any>} */ p) => raceTimeout(p, PROBE_TIMEOUT_MS, () => new SttError('provider/request-failed', `no response within ${PROBE_TIMEOUT_MS / 1000}s`, { retryable: true }));
     if (id === 'openai') {
       const key = await this.secrets.get('openai', 'apiKey');
       if (!key) throw new SttError('provider/credentials-missing', 'API Key 未设置');
-      const res = await withTimeout(fetchImpl(`${cfg.baseUrl.replace(/\/$/, '')}/models`, { headers: { authorization: `Bearer ${key}` } }), 15000);
-      if (!res.ok) throw new SttError(res.status === 401 || res.status === 403 ? 'provider/auth-failed' : 'provider/request-failed', `HTTP ${res.status}`);
+      const res = await probeTimeout(fetchImpl(`${cfg.baseUrl.replace(/\/$/, '')}/models`, { headers: { authorization: `Bearer ${key}` } }));
+      if (!res.ok) throw httpFailure(res.status, `HTTP ${res.status}`);
       return { ok: true, detail: `HTTP ${res.status}` };
     }
     if (id === 'dashscope') {
       const key = await this.secrets.get('dashscope', 'apiKey');
       if (!key) throw new SttError('provider/credentials-missing', 'API Key 未设置');
-      const res = await withTimeout(fetchImpl(`${(cfg.baseUrl ?? 'https://dashscope.aliyuncs.com/api/v1').replace(/\/+$/, '')}/uploads?action=getPolicy&model=${encodeURIComponent(cfg.model)}`, { headers: { authorization: `Bearer ${key}` } }), 15000);
-      if (!res.ok) throw new SttError(res.status === 401 || res.status === 403 ? 'provider/auth-failed' : 'provider/request-failed', `HTTP ${res.status}`);
+      // cfg.baseUrl is the bare domain (providers append /api/v1/... themselves) — testProvider must too.
+      const dashBase = dashscopeBase(cfg.baseUrl ?? 'https://dashscope.aliyuncs.com');
+      const res = await probeTimeout(fetchImpl(`${dashBase}/api/v1/uploads?action=getPolicy&model=${encodeURIComponent(cfg.model)}`, { headers: { authorization: `Bearer ${key}` } }));
+      if (!res.ok) throw httpFailure(res.status, `HTTP ${res.status}`);
       return { ok: true, detail: `HTTP ${res.status}` };
     }
-    if (id === 'volcengine' || id === 'xfyun') {
-      // Neither vendor has a free authenticated ping; we only verify the credentials are present.
+    if (id === 'volcengine' || id === 'xfyun' || id === 'tencent') {
+      // None of these vendors has a side-effect-free authenticated ping; verify credentials are present.
       const scope = PROVIDER_SECRET_SCOPE[id];
       const fields = await this.secrets.fields(scope);
       const missing = SECRET_SCOPES[scope].fields.filter((f) => f.secret && !fields.includes(f.name)).map((f) => f.label);

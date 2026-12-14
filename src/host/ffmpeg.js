@@ -24,7 +24,14 @@ export async function resolveFfmpeg(configured, spawn = nodeSpawnFn) {
   for (const candidate of candidates) {
     if (await canRun(candidate, spawn)) return candidate;
   }
-  throw new SttError('env/ffmpeg-missing', 'ffmpeg was not found: neither the bundled binary nor one on PATH could be run. Install it (e.g. `brew install ffmpeg`) and restart DSH.');
+  throw new SttError('env/ffmpeg-missing', `ffmpeg was not found: neither the bundled binary nor one on PATH could be run. Install it (e.g. ${installHint()}) and restart DSH.`);
+}
+
+/** Package-manager hint for the current platform, so the error is actionable everywhere. */
+function installHint() {
+  if (process.platform === 'darwin') return '`brew install ffmpeg`';
+  if (process.platform === 'win32') return '`winget install Gyan.FFmpeg` (or `choco install ffmpeg`)';
+  return '`apt install ffmpeg` / `dnf install ffmpeg` / `pacman -S ffmpeg`';
 }
 
 /** @param {string} bin @param {import('./process.js').SpawnFn} spawn */

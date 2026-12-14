@@ -63,6 +63,13 @@ export const MODEL_CATALOG = {
     // The modelscope mirror ships different builds of both files (own sha256+size pinned from the mirror).
     'zh-2023-09-14': { dir: 'paraformer-zh-2023-09-14', label: 'Paraformer zh · int8 (2023-09-14)', files: [hf('sherpa-onnx-paraformer-zh-2023-09-14', 'model.int8.onnx', 243371218, 'f36a0433bcf096bd6d6f11b80a3ac8bed110bdca632fe0d731df8d1a84475945', 'def027084691107096b5ebba69785756d63de6c5', { ms: { repo: 'pengzhendong/sherpa-onnx-paraformer-zh', size: 227330205, sha256: '90bc03034ae1bef9575f8cc798cd1519c8be8aa9e8b458a033e32017ff4d584c' } }), hf('sherpa-onnx-paraformer-zh-2023-09-14', 'tokens.txt', 75756, '59aba8873a2ed1e122c25fee421e25f283b63290efbde85c1f01a853d83cb6e6', 'def027084691107096b5ebba69785756d63de6c5', { ms: { repo: 'pengzhendong/sherpa-onnx-paraformer-zh', size: 75354, sha256: '6c0e3b35cece259829e6cb5b8d90d13db88f61ea3a2953d11898e4b2bfd7a2e2' } })] },
   },
+  sensevoice: {
+    // SenseVoice-Small: CTC, zh/en/ja/ko/yue, token-level timestamps, inverse-text normalization in
+    // the 2024-07-17 export. No ModelScope mirror exists for this repo (checked 2026-12-13), so it
+    // downloads from the two HF origins only (hf-mirror.com covers slow HF links). Sizes/hashes
+    // measured from the pinned rev.
+    small: { dir: 'sensevoice-small-int8', label: 'SenseVoice small · int8 (zh/en/ja/ko/yue)', files: [hf('sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17', 'model.int8.onnx', 239233841, 'c71f0ce00bec95b07744e116345e33d8cbbe08cef896382cf907bf4b51a2cd51', '2365baeacb507f821a0c8120fcee3d484dba7a07'), hf('sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17', 'tokens.txt', 315894, 'f449eb28dc567533d7fa59be34e2abca8784f771850c78a47fb731a31429a1dc', '2365baeacb507f821a0c8120fcee3d484dba7a07')] },
+  },
   punctuation: {
     'ct-transformer-zh-en-2024-04-12': {
       dir: 'punct-ct-transformer-zh-en-int8',
@@ -103,6 +110,7 @@ export const MODEL_CATALOG = {
 export const DEFAULT_MODELS = {
   whisper: 'small',
   paraformer: 'zh-2023-09-14',
+  sensevoice: 'small',
   punctuation: 'ct-transformer-zh-en-2024-04-12',
   diarization: 'pyannote-seg-3-0',
   embedding: 'zh',
@@ -119,6 +127,8 @@ export function modelsForJob(params) {
   if (params.provider === 'paraformer') {
     list.push({ kind: 'paraformer', id: DEFAULT_MODELS.paraformer });
     list.push({ kind: 'punctuation', id: DEFAULT_MODELS.punctuation });
+  } else if (params.provider === 'sensevoice') {
+    list.push({ kind: 'sensevoice', id: DEFAULT_MODELS.sensevoice });
   } else {
     list.push({ kind: 'whisper', id: params.whisperModel ?? DEFAULT_MODELS.whisper });
   }
@@ -165,12 +175,41 @@ export function assertPinned(entry) {
  *  lists live (`src/host/provider-models.js`), so a stale or partial preset never blocks a newer model id. */
 export const PROVIDER_MODEL_PRESETS = Object.freeze({
   openai: ['gpt-4o-transcribe', 'gpt-4o-mini-transcribe', 'gpt-4o-transcribe-diarize', 'whisper-1'],
-  dashscope: ['paraformer-v2', 'fun-asr', 'qwen-audio-3.1-asr-flash-filetrans', 'qwen-audio-3.0-asr-flash-filetrans', 'qwen3-asr-flash-filetrans', 'paraformer-8k-v2'],
-  volcengine: ['bigmodel', 'seed-asr'],
+  dashscope: [
+    { value: 'paraformer-v2', label: 'Paraformer 2.0 · 中英为主，通用录音' },
+    { value: 'fun-asr', label: 'Fun-ASR · 中英自由说，抗噪更强' },
+    { value: 'qwen3-asr-flash-filetrans', label: 'Qwen3-ASR Flash · 文件转写' },
+    { value: 'qwen-audio-3.1-asr-flash-filetrans', label: 'Qwen-Audio 3.1 ASR Flash · 文件转写' },
+    { value: 'qwen-audio-3.0-asr-flash-filetrans', label: 'Qwen-Audio 3.0 ASR Flash · 文件转写' },
+    { value: 'paraformer-8k-v2', label: 'Paraformer 8k · 电话录音专用' },
+  ],
+  volcengine: [], // model fixed to bigmodel (2.0 resource)
   xfyun: [],
+  // Entries may be plain model ids or { value, label } for a friendlier dropdown. The label leads
+  // with the engine id so the selected input value always matches what the user picked.
+  tencent: [
+    { value: '16k_zh', label: '中文普通话 · 通用（每月有免费额度）' },
+    { value: '16k_zh_dialect', label: '中文多方言 · 通用（每月有免费额度）' },
+    { value: '16k_zh-PY', label: '中英粤混合 · 通用（每月有免费额度）' },
+    { value: '16k_zh_en', label: '中英 · 大模型 1.0（31 种方言）' },
+    { value: '16k_zh_en_2.0', label: '中英 · 大模型 2.0（31 种方言）' },
+    { value: '16k_zh_en_meeting', label: '中英会议 · 大模型 2.0（多人对话）' },
+  ],
 });
 
 /** Whether the provider exposes a model-listing endpoint the plugin knows how to read. @param {string} id */
 export function providerModelListSupported(id) {
   return id === 'openai' || id === 'dashscope';
+}
+
+/** A preset entry may be a plain model id or `{ value, label }`; normalize to the latter form.
+ *  @param {string | { value: string, label?: string }} m @returns {{ value: string, label: string }} */
+export function normalizeModelPreset(m) {
+  return typeof m === 'string' ? { value: m, label: m } : m;
+}
+
+/** Merge model lists by id, first occurrence wins (so curated presets keep their labels ahead of
+ *  raw vendor rows). @param {{ value: string }[][]} lists @returns {{ value: string }[]} */
+export function dedupeByValue(...lists) {
+  return [...new Map(lists.flat().map((m) => [m.value, m])).values()];
 }

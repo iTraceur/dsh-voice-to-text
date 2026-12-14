@@ -16,6 +16,11 @@ import { dashscopeBase } from './providers/cloud.js';
 
 /** @typedef {{ url: string, cleanup: () => Promise<void>, key?: string }} Upload */
 
+/** Rethrow aborts (fetch rejects with an AbortError when `signal` fires) as a user-cancel error. */
+function throwIfCancelled(/** @type {AbortSignal|undefined} */ signal) {
+  if (signal?.aborted) throw new SttError('job/cancelled', 'cancelled by user');
+}
+
 const sha256Hex = (/** @type {string|Buffer} */ data) => createHash('sha256').update(data).digest('hex');
 const hmac = (/** @type {Buffer|string} */ key, /** @type {string} */ data) => createHmac('sha256', key).update(data).digest();
 const toHex = (/** @type {Buffer} */ b) => b.toString('hex');
@@ -89,14 +94,14 @@ export function createS3Uploader(cfg, cred, fetchImpl = fetch) {
 
   return {
     id: 's3',
-    /** @param {string} file @param {string} jobId @param {string} fileName @param {(bytes: number) => void} [onProgress] */
-    async upload(file, jobId, fileName, onProgress) {
+    /** @param {string} file @param {string} jobId @param {string} fileName @param {(bytes: number) => void} [onProgress] @param {AbortSignal} [signal] */
+    async upload(file, jobId, fileName, onProgress, signal) {
       const key = keyFor(jobId, fileName);
       const s = await stat(file);
       const { url, headers } = signS3({ method: 'PUT', endpoint, bucket: cfg.bucket, key, region, ...cred, forcePathStyle: cfg.forcePathStyle, headers: { 'content-type': 'application/octet-stream' } });
       let sent = 0;
       const counter = new Transform({ transform(/** @type {Buffer} */ chunk, _enc, cb) { sent += chunk.length; onProgress?.(sent); cb(null, chunk); } });
-      const res = await fetchImpl(url, { method: 'PUT', headers: { ...headers, 'content-length': String(s.size) }, body: createReadStream(file).pipe(counter), duplex: 'half' }).catch((e) => { throw new SttError('upload/failed', `object storage upload failed: ${e.message}`, { cause: e, retryable: true }); });
+      const res = await fetchImpl(url, { method: 'PUT', headers: { ...headers, 'content-length': String(s.size) }, body: createReadStream(file).pipe(counter), duplex: 'half', signal }).catch((e) => { throwIfCancelled(signal); throw new SttError('upload/failed', `object storage upload failed: ${e.message}`, { cause: e, retryable: true }); });
       if (!res.ok) {
         const body = (await res.text().catch(() => '')).slice(0, 500);
         throw new SttError('upload/failed', `object storage answered ${res.status} for PUT ${key}: ${body}`, { details: { status: res.status }, retryable: res.status >= 500 || res.status === 429 });
@@ -130,9 +135,9 @@ function publicUrlFor(cfg, key) {
 export function createDashscopeOssUploader(apiKey, baseUrl, model, fetchImpl = fetch) {
   return {
     id: 'dashscope-oss',
-    async upload(/** @type {string} */ file, /** @type {string} */ _jobId, /** @type {string} */ fileName) {
+    async upload(/** @type {string} */ file, /** @type {string} */ _jobId, /** @type {string} */ fileName, /** @type {(bytes: number) => void} */ _onProgress, /** @type {AbortSignal} */ signal) {
       const base = dashscopeBase(baseUrl);
-      const policyRes = await fetchImpl(`${base}/api/v1/uploads?action=getPolicy&model=${encodeURIComponent(model)}`, { headers: { Authorization: `Bearer ${apiKey}` } });
+      const policyRes = await fetchImpl(`${base}/api/v1/uploads?action=getPolicy&model=${encodeURIComponent(model)}`, { headers: { Authorization: `Bearer ${apiKey}` }, signal }).catch((e) => { throwIfCancelled(signal); throw e; });
       const policyJson = await policyRes.json().catch(() => ({}));
       if (!policyRes.ok || !policyJson?.data?.policy) {
         throw new SttError('upload/failed', `DashScope upload policy request failed (${policyRes.status}): ${JSON.stringify(policyJson).slice(0, 300)}`, { retryable: policyRes.status >= 500 });
@@ -148,7 +153,7 @@ export function createDashscopeOssUploader(apiKey, baseUrl, model, fetchImpl = f
       form.set('x-oss-forbid-overwrite', 'true');
       // File-backed Blob streams straight off disk; its known size lets undici set an exact content-length.
       form.set('file', await openAsBlob(file, { type: 'application/octet-stream' }), fileName);
-      const up = await fetchImpl(p.upload_host, { method: 'POST', body: form });
+      const up = await fetchImpl(p.upload_host, { method: 'POST', body: form, signal }).catch((e) => { throwIfCancelled(signal); throw e; });
       if (!up.ok) throw new SttError('upload/failed', `DashScope OSS upload failed (${up.status}): ${(await up.text().catch(() => '')).slice(0, 300)}`, { retryable: up.status >= 500 });
       await up.body?.cancel();
       return { url: `oss://${key}`, async cleanup() { /* objects expire with the policy */ } };
@@ -156,7 +161,7 @@ export function createDashscopeOssUploader(apiKey, baseUrl, model, fetchImpl = f
   };
 }
 
-/** @typedef {{ kind: 'direct' } | { kind: 'dashscope' | 's3', uploader: { upload(file: string, jobId: string, fileName: string): Promise<Upload> } } | { kind: 'none' }} RelayChoice */
+/** @typedef {{ kind: 'direct' } | { kind: 'dashscope' | 's3', uploader: { upload(file: string, jobId: string, fileName: string, onProgress?: (bytes: number) => void, signal?: AbortSignal): Promise<Upload> } } | { kind: 'none' }} RelayChoice */
 
 /**
  * Relay candidates for a job, in priority order.

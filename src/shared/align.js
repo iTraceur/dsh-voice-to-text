@@ -2,7 +2,7 @@
  * Alignment logic shared by the host pipeline and tests (pure functions, no I/O).
  *
  * @typedef {{ start: number, end: number }} Span
- * @typedef {{ start: number, end: number, speaker: string }} Turn
+ * @typedef {{ start: number, end: number, speaker: string, speakerConfidence?: number }} Turn
  * @typedef {{ w: string, s: number, e: number }} Word
  * @typedef {{ id?: number, start: number, end: number, speaker: string, text: string, words?: Word[], ambiguous?: boolean }} Segment
  * @typedef {{ start: number, end: number, text: string, words?: Word[] }} TimedText
@@ -14,8 +14,17 @@ import { overlapSeconds } from './format.js';
 const SENTENCE_END = /[。！？；!?;]/;
 /** Softer boundaries used only to shorten an over-long sentence. */
 const CLAUSE_END = /[，,、：:]/;
+/** Sentence-final punctuation that closes a mergeable sentence; closing quotes may follow. Semicolons
+ * deliberately do NOT close one: `A；B` reads as two clauses of one sentence and stays merged. */
+const MERGE_END = /[。！？!?…]\s*[”’"'\)\]】』」]*$/;
 const isPunct = (/** @type {string} */ c) => /[\p{P}\p{S}]/u.test(c);
 const byStart = (/** @type {Span} */ a, /** @type {Span} */ b) => a.start - b.start || a.end - b.end;
+
+/** Spread-able `{ speakerConfidence }` for a turn or segment: `...withConfidence(t)` keeps the
+ *  key absent when no confidence is known, instead of writing an explicit `undefined`. */
+export function withConfidence(/** @type {{ speakerConfidence?: number }} */ t) {
+  return t.speakerConfidence !== undefined ? { speakerConfidence: t.speakerConfidence } : {};
+}
 
 /** Sort turns chronologically and drop empty ones. @param {Turn[]} turns */
 export function normalizeTurns(turns) {
@@ -26,7 +35,7 @@ export function normalizeTurns(turns) {
       // Re-check the span after clamping start up, so a turn that only "looked" valid off-timeline
       // (negative end) cannot survive as end < start.
       const end = Math.max(start + 0.005, t.end);
-      return { start, end, speaker: String(t.speaker ?? 'spk_0') };
+      return { start, end, speaker: String(t.speaker ?? 'spk_0'), ...withConfidence(t) };
     })
     .sort(byStart);
 }
@@ -72,6 +81,8 @@ export function smoothTurns(turns, options = {}) {
       // Too brief to trust at all: a containing neighbour wins; otherwise the longer one does.
       const from = contains(prev) ? prev : contains(next) ? next : prevLen >= nextLen ? prev : next;
       t.speaker = /** @type {Turn} */ (from).speaker;
+      // The confidence belonged to the previous label; the fold is a heuristic guess with none.
+      delete t.speakerConfidence;
       continue;
     }
     // Short-turn rule: follow the temporally closer neighbour, but only trust a neighbour long
@@ -84,12 +95,29 @@ export function smoothTurns(turns, options = {}) {
     const other = gp <= gn ? next : prev;
     const from = trusted(closer) ? closer : trusted(other) ? other : /** @type {Turn} */ (closer);
     t.speaker = from.speaker;
+    delete t.speakerConfidence;
   }
+  return mergeAdjacentTurns(out);
+}
+
+/**
+ * Merge same-speaker turns that touch (gap < 0.3 s) or sit fully inside their predecessor.
+ * `smoothTurns` uses this on raw clustering output; `runDiarization` runs it again after
+ * `limitSpeakers`, whose fold can turn previously distinct runs into same-speaker neighbours
+ * or leave short turns nested inside a longer one (shapes the aligner then has to guess at).
+ * Overlapping different-speaker turns stay untouched: that disagreement is real clustering
+ * signal, and alignSegmentsToTurns picks the largest overlap.
+ * @param {{ start: number, end: number, speaker: string }[]} turns
+ */
+export function mergeAdjacentTurns(turns) {
   const merged = [];
-  for (const t of out) {
+  for (const t of [...turns].sort(byStart)) {
     const last = merged[merged.length - 1];
-    if (last && last.speaker === t.speaker && t.start - last.end < 0.3) last.end = Math.max(last.end, t.end);
-    else merged.push({ ...t });
+    if (last && last.speaker === t.speaker && (t.start - last.end < 0.3 || t.end <= last.end)) {
+      last.end = Math.max(last.end, t.end);
+    } else {
+      merged.push({ ...t });
+    }
   }
   return merged;
 }
@@ -117,26 +145,27 @@ export function buildUnits(vadSpans, turns, options = {}) {
   const sortedTurns = normalizeTurns(turns);
 
   // 1. intersect
-  /** @type {{ start: number, end: number, speaker: string }[]} */
+  /** @type {{ start: number, end: number, speaker: string, speakerConfidence?: number }[]} */
   const pieces = [];
   for (const r of [...vadSpans].sort(byStart)) {
     let matched = false;
     for (const t of sortedTurns) {
       const start = Math.max(r.start, t.start);
       const end = Math.min(r.end, t.end);
-      if (end - start > 0.01) { pieces.push({ start, end, speaker: t.speaker }); matched = true; }
+      if (end - start > 0.01) { pieces.push({ start, end, speaker: t.speaker, speakerConfidence: t.speakerConfidence }); matched = true; }
     }
     if (!matched) {
       // VAD found speech no turn covers; hand it to the nearest turn's speaker so the audio is not dropped.
       const prev = sortedTurns.findLast((t) => t.start <= r.start);
       const next = sortedTurns.find((t) => t.end >= r.end);
-      pieces.push({ start: r.start, end: r.end, speaker: (prev ?? next)?.speaker ?? 'spk_0' });
+      const turn = prev ?? next;
+      pieces.push({ start: r.start, end: r.end, speaker: turn?.speaker ?? 'spk_0', speakerConfidence: turn?.speakerConfidence });
     }
   }
   pieces.sort(byStart);
 
   // 2 + 3. group fragments and merge adjacent same-speaker pieces
-  /** @type {{ start: number, end: number, speaker: string, pieces: Span[] }[]} */
+  /** @type {{ start: number, end: number, speaker: string, speakerConfidence?: number, pieces: Span[] }[]} */
   const groups = [];
   let forceNext = false;
   for (let i = 0; i < pieces.length; i++) {
@@ -148,18 +177,21 @@ export function buildUnits(vadSpans, turns, options = {}) {
     if (last && last.speaker === p.speaker && (gap <= mergeGap || short || forceNext)) {
       last.pieces.push({ start: p.start, end: p.end });
       last.end = p.end;
+      // The merged unit is only as trustworthy as its weakest part: a suspect fragment must stay
+      // visible as suspect after merging, not hide inside a confident neighbour.
+      last.speakerConfidence = weakest(last.speakerConfidence, p.speakerConfidence);
       forceNext = false;
       continue;
     }
     // A short piece followed by a same-speaker piece joins that one on the next iteration regardless of the gap.
     forceNext = short && next !== undefined && next.speaker === p.speaker && next.start - p.end <= 1.5;
-    groups.push({ start: p.start, end: p.end, speaker: p.speaker, pieces: [{ start: p.start, end: p.end }] });
+    groups.push({ start: p.start, end: p.end, speaker: p.speaker, speakerConfidence: p.speakerConfidence, pieces: [{ start: p.start, end: p.end }] });
   }
   // Drop groups that are still too short (no same-speaker neighbour to join).
   const kept = groups.filter((g) => g.pieces.reduce((sum, p) => sum + (p.end - p.start), 0) >= minSeconds || groups.length === 1);
 
   // 4. split over-long groups
-  /** @type {{ start: number, end: number, speaker: string, pieces: Span[] }[]} */
+  /** @type {{ start: number, end: number, speaker: string, speakerConfidence?: number, pieces: Span[] }[]} */
   const split = [];
   for (const g of kept) split.push(...splitGroup(g, maxSeconds, minSeconds));
   split.sort(byStart);
@@ -176,6 +208,7 @@ export function buildUnits(vadSpans, turns, options = {}) {
       sliceStart: Math.max(lower, u.start - pad),
       sliceEnd: Math.min(upper, u.end + pad),
       speaker: u.speaker,
+      ...withConfidence(u),
     };
   });
 }
@@ -199,8 +232,8 @@ export function splitGroup(g, maxSeconds, minSeconds) {
     if (gap > bestGap && speech(left) >= minSeconds && speech(right) >= minSeconds) { best = i; bestGap = gap; }
   }
   if (best >= 0) {
-    const left = { start: g.start, end: g.pieces[best - 1].end, speaker: g.speaker, pieces: g.pieces.slice(0, best) };
-    const right = { start: g.pieces[best].start, end: g.end, speaker: g.speaker, pieces: g.pieces.slice(best) };
+    const left = { start: g.start, end: g.pieces[best - 1].end, speaker: g.speaker, speakerConfidence: g.speakerConfidence, pieces: g.pieces.slice(0, best) };
+    const right = { start: g.pieces[best].start, end: g.end, speaker: g.speaker, speakerConfidence: g.speakerConfidence, pieces: g.pieces.slice(best) };
     return [...splitGroup(left, maxSeconds, minSeconds), ...splitGroup(right, maxSeconds, minSeconds)];
   }
   // even split by time, clipping pieces
@@ -213,9 +246,16 @@ export function splitGroup(g, maxSeconds, minSeconds) {
     const pieces = g.pieces
       .map((p) => ({ start: Math.max(p.start, start), end: Math.min(p.end, end) }))
       .filter((p) => p.end - p.start > 0.01);
-    parts.push({ start, end, speaker: g.speaker, pieces });
+    parts.push({ start, end, speaker: g.speaker, speakerConfidence: g.speakerConfidence, pieces });
   }
   return parts;
+}
+
+/** The weaker of two optional confidences; `undefined` means unknown, not zero. @param {number|undefined} a @param {number|undefined} b */
+function weakest(a, b) {
+  if (a === undefined) return b;
+  if (b === undefined) return a;
+  return Math.min(a, b);
 }
 
 /**
@@ -237,13 +277,14 @@ export function alignSegmentsToTurns(segments, turns) {
         const d = Math.min(Math.abs(mid - t.start), Math.abs(mid - t.end), mid > t.start && mid < t.end ? 0 : Number.POSITIVE_INFINITY);
         return !best || d < best.d ? { t, d } : best;
       }, /** @type {{t: Turn, d: number}|undefined} */ undefined);
-      return { ...s, speaker: (nearest ?? sorted[0]).t.speaker, ambiguous: false };
+      const hit = (nearest ?? sorted[0]).t;
+      return { ...s, speaker: hit.speaker, ...withConfidence(hit), ambiguous: false };
     }
     const top = positive[0];
     const second = positive[1];
     const total = positive.reduce((sum, x) => sum + x.o, 0);
     const ratio = second ? second.o / (total || 1) : 0;
-    return { ...s, speaker: top.t.speaker, ambiguous: ratio >= 0.4 };
+    return { ...s, speaker: top.t.speaker, ...withConfidence(top.t), ambiguous: ratio >= 0.4 };
   });
 }
 
@@ -359,6 +400,11 @@ export function sentencesFromWords(words, punctuated, options = {}) {
       offset++;
       if (offset >= word.w.length) { current.push(word); k++; offset = 0; }
       text += c;
+      // Models with native punctuation (SenseVoice) emit sentence-end marks as ordinary
+      // tokens; they land in this branch, so the flush must happen here too — otherwise a
+      // whole unit sticks together as one sentence and sentence-level speaker re-judging
+      // can never separate a turn boundary inside it.
+      if (SENTENCE_END.test(c)) flush();
       continue;
     }
     if (isPunct(c)) {
@@ -530,7 +576,7 @@ export function buildChunks(vadSpans, turns, options = {}) {
  * @returns {Segment[]}
  */
 export function filterHallucinations(segments, options = {}) {
-  const phrases = (options.phrases ?? []).map((p) => p.trim()).filter(Boolean);
+  const phrases = (options.phrases ?? []).map((p) => p.trim().replace(/[\s\p{P}\p{S}]/gu, '')).filter(Boolean);
   const repeatLimit = Math.max(2, options.repeatLimit ?? 4);
   /** @type {Segment[]} */
   const out = [];
@@ -540,7 +586,7 @@ export function filterHallucinations(segments, options = {}) {
   for (const seg of segments) {
     const compact = seg.text.replace(/[\s\p{P}\p{S}]/gu, '');
     if (compact === '') { run = 0; lastKey = ''; continue; }
-    if (phrases.some((p) => seg.text.includes(p))) { run = 0; lastKey = ''; continue; }
+    if (phrases.includes(compact)) { run = 0; lastKey = ''; continue; }
     const key = `${seg.speaker}|${compact}`;
     if (key === lastKey) run++; else { run = 1; lastKey = key; runStart = out.length; }
     if (run >= repeatLimit) { out.length = runStart; continue; } // a run this long is a loop: drop all of it
@@ -569,6 +615,141 @@ export function smoothTimestamps(segments) {
 /** Remove empty-text segments. @param {Segment[]} segments */
 export function dropEmpty(segments) {
   return segments.filter((s) => s.text.replace(/[\s\p{P}\p{S}]/gu, '').length > 0);
+}
+
+const joinSentenceText = (/** @type {string} */ a, /** @type {string} */ b) => {
+  const x = a.trimEnd();
+  const y = b.trimStart();
+  return /[A-Za-z0-9]$/.test(x) && /^[A-Za-z0-9]/.test(y) ? `${x} ${y}` : x + y;
+};
+
+/** Merge kernel shared by `mergeAdjacentSentences` and `groupSpeakerTurns`: fuse adjacent same-speaker,
+ *  unambiguous segments whose gap fits `gapSeconds`; text is joined, word lists concatenate, the
+ *  weakest confidence wins. The callers differ only in how an over-long union is handled (`resplit`:
+ *  re-split at clause punctuation vs. refusing to join past `maxSeconds`) and in whether a finished
+ *  sentence blocks the join (`stopAtSentenceEnd`). */
+function mergeAdjacent(/** @type {Segment[]} */ segments, /** @type {{ gapSeconds: number, maxSeconds: number, stopAtSentenceEnd: boolean, resplit: boolean }} */ o) {
+  /** @type {Segment[]} */
+  const out = [];
+  for (const seg of segments) {
+    const last = out[out.length - 1];
+    const joinable = Boolean(
+      last
+      && last.speaker === seg.speaker
+      && !last.ambiguous && !seg.ambiguous
+      && seg.start - last.end <= o.gapSeconds
+      && (!o.stopAtSentenceEnd || !MERGE_END.test(last.text.trim()))
+      && (o.resplit || seg.end - last.start <= o.maxSeconds)
+    );
+    if (!joinable) { out.push({ ...seg }); continue; }
+    const text = joinSentenceText(last.text, seg.text);
+    const words = last.words || seg.words ? [...(last.words ?? []), ...(seg.words ?? [])] : undefined;
+    const confidence = weakest(last.speakerConfidence, seg.speakerConfidence);
+    const merged = { ...last, text, end: Math.max(last.end, seg.end), ...(confidence !== undefined ? { speakerConfidence: confidence } : {}), ...(words && words.length > 0 ? { words } : {}) };
+    const pieces = o.resplit && merged.end - merged.start > o.maxSeconds
+      ? shortenSentence(/** @type {any} */ (merged), o.maxSeconds).map((p) => ({ ...p, speaker: merged.speaker }))
+      : [merged];
+    out.splice(out.length - 1, 1, ...pieces);
+  }
+  return out;
+}
+
+/**
+ * Merge adjacent same-speaker segments that read as one broken sentence: the time gap between them is
+ * small, the earlier segment does not end with sentence-final punctuation, and neither straddles
+ * speakers (ambiguous). VAD-driven cutting splits on any pause above the silence threshold, so a
+ * natural mid-sentence pause shreds one sentence into fragments; this restores sentence integrity
+ * after recognition (subtitle-style "sentence completeness first"). Merged sentences longer than
+ * `maxSeconds` are re-split at clause punctuation via `shortenSentence` so cues stay readable.
+ * @param {Segment[]} segments chronological segments (run after `dropEmpty`)
+ * @param {{ gapSeconds?: number, maxSeconds?: number }} [options]
+ * @returns {Segment[]}
+ */
+export function mergeAdjacentSentences(segments, options = {}) {
+  return mergeAdjacent(segments, { gapSeconds: 0.8, maxSeconds: 7, stopAtSentenceEnd: true, resplit: true, ...options });
+}
+
+/**
+ * Merge adjacent same-speaker segments into readable turn blocks. Caption-style engines (cloud
+ * ResultDetail) emit one comma fragment per cue with zero gaps, so sentence-integrity merging
+ * can never help (every cue already ends in punctuation and re-splitting undoes the merge).
+ * Run this AFTER speaker re-judgement so blocks follow the corrected labels. Segments flagged
+ * `ambiguous` (unsure timestamps) never fuse on either side — and the flag survives on the
+ * block it belongs to. A join is refused once the block would span more than `maxSeconds`.
+ * @param {Segment[]} segments chronological segments
+ * @param {{ maxSeconds?: number, gapSeconds?: number }} [options]
+ * @returns {Segment[]} turn blocks
+ */
+export function groupSpeakerTurns(segments, options = {}) {
+  return mergeAdjacent(segments, { gapSeconds: 2, maxSeconds: 12, stopAtSentenceEnd: false, resplit: false, ...options });
+}
+
+/**
+ * Split sentences that contain an internal silence of at least `gapSeconds`. A long pause inside a
+ * punctuated sentence almost always marks a speaker handoff the ASR punctuation glued together
+ * (the next voice's first words ride along in the previous speaker's sentence). Only sentences
+ * with word timestamps can be checked; the tail keeps at least `minTailWords` words so a lone
+ * filler never becomes a one-word sentence. Split parts stay adjacent, so `mergeAdjacentSentences`
+ * (running after this) will not glue them back across a gap larger than its own threshold.
+ * @param {{ start: number, end: number, speaker: string, text: string, words?: { s: number, e: number, w: string }[], [k: string]: unknown }[]} segments
+ * @param {{ gapSeconds?: number, minTailWords?: number }} [options]
+ * @returns {typeof segments} new array, original order preserved
+ */
+export function splitSentencesAtGaps(segments, options = {}) {
+  const gapSeconds = options.gapSeconds ?? 1.0;
+  const minTailWords = options.minTailWords ?? 2;
+  /** @param {{ w: string }[]} ws */
+  const wordsText = (ws) => ws.map((w) => w.w).reduce((acc, t) => joinSentenceText(acc, t), '');
+  /** @type {typeof segments} */
+  const out = [];
+  for (const seg of segments) {
+    const queue = [seg];
+    while (queue.length > 0) {
+      const cur = /** @type {typeof seg} */ (queue.shift());
+      const words = cur.words ?? [];
+      let splitAt = -1;
+      for (let i = 0; i + minTailWords < words.length; i++) {
+        if (words[i + 1].s - words[i].e >= gapSeconds) { splitAt = i; break; }
+      }
+      if (splitAt < 0) { out.push(cur); continue; }
+      const head = words.slice(0, splitAt + 1);
+      const tail = words.slice(splitAt + 1);
+      // Cut the ORIGINAL text at the code point where the tail's first word begins, so punctuation
+      // survives the split — bare-word engines (Paraformer) carry it only in `text`, and rebuilding
+      // from the words would drop it (and re-glue the halves downstream). Desynced text/words fall
+      // back to the punctuation-less rebuild.
+      const chars = [...cur.text];
+      const charTimes = charTimeMap(cur.text, words, cur.start, cur.end);
+      let cutPos = chars.findIndex((_, i) => charTimes.starts[i] >= tail[0].s - 1e-6);
+      if (cutPos <= 0 || cutPos >= chars.length) cutPos = -1;
+      // unshift(head, tail): the head part must leave the work queue first so output order matches.
+      queue.unshift({
+        ...cur,
+        start: cur.start,
+        end: head[head.length - 1].e,
+        text: cutPos < 0 ? wordsText(head) : chars.slice(0, cutPos).join(''),
+        words: head,
+      }, {
+        ...cur,
+        start: tail[0].s,
+        end: cur.end,
+        text: cutPos < 0 ? wordsText(tail) : chars.slice(cutPos).join(''),
+        words: tail,
+      });
+    }
+  }
+  return out;
+}
+
+/**
+ * Drop SenseVoice rich-tag tokens (`<|zh|>`, `<|NEUTRAL|>`, `<|Speech|>`, `<|withitn|>`, …) from a
+ * decoder token stream, keeping real content tokens untouched. SenseVoice wraps every slice's output
+ * in these tags; the plain CTC word pipeline must not see them as words.
+ * @param {string[]} tokens
+ * @returns {string[]}
+ */
+export function stripRichTagTokens(tokens) {
+  return tokens.filter((t) => !/^<\|[^|]*\|>$/.test(t));
 }
 
 /**

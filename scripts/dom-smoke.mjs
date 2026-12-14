@@ -2,65 +2,26 @@
 // Host entry running on a local HTTP server, lets its effects run with real API data, clicks through the job list,
 // the transcript view and the settings tab, and reports every error React or the page logs.
 // Usage: node scripts/dom-smoke.mjs [dataRoot=/tmp/dsh-voice-to-text-host] [whisperModel=tiny] [audio=/tmp/dsh-voice-to-text-test/dialogue.wav]
-import { spawn as nodeSpawn } from 'node:child_process';
-import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { JSDOM } from 'jsdom';
-import { apply } from '../index.js';
-import { API_PREFIX, API_ROUTE } from '../src/shared/constants.js';
+import { API_ROUTE } from '../src/shared/constants.js';
+import { serveHost } from './host-harness.mjs';
 
 const dataRoot = process.argv[2] ?? '/tmp/dsh-voice-to-text-host';
 const whisperModel = process.argv[3] ?? 'tiny';
 const audio = process.argv[4] ?? '/tmp/dsh-voice-to-text-test/dialogue.wav';
 
-// ───────────────────────── real Host entry on a fake cordis context (same harness as host-smoke.mjs) ─────────────────────────
-const routes = [];
+// ───────────────────────── real Host entry on a fake cordis context (scripts/host-harness.mjs) ─────────────────────────
 const tools = new Map();
 const records = new Map();
-const credentials = {
-  resolve: async () => undefined,
-  readRecord: async (k) => records.get(k),
-  describeRecord: async (k) => ({ configured: records.has(k), writable: true }),
-  listRecords: async () => [...records.keys()],
-  modifyRecord: async (k, fn) => { const next = await fn(records.get(k)); if (next) records.set(k, next); else records.delete(k); },
-  deleteRecord: async (k) => records.delete(k),
-};
-const services = {
-  credentials,
-  subprocess: {
-    spawn(spec) {
-      const child = nodeSpawn(spec.argv[0], spec.argv.slice(1), { cwd: spec.cwd, env: spec.env, stdio: ['ignore', 'pipe', 'pipe'] });
-      return { stdout: child.stdout, stderr: child.stderr, done: new Promise((r) => child.on('exit', (exitCode, signal) => r({ exitCode, signal }))), terminate: () => child.kill('SIGKILL') };
-    },
-  },
-  tools: { register(def) { tools.set(def.name, def); } },
-};
-const hostCtx = {
-  effect(fn) { return fn(); },
-  subprocess: services.subprocess,
-  credentials,
-  get(name) { return services[name]; },
-  inject(names, callback) { return names.every((n) => services[n]) ? callback(hostCtx) : undefined; },
-  provide() {},
-  fiber: { entry: null },
-  connection: { requestRejection: () => undefined },
-  webServer: { register({ kind, path, handler }) { routes.push({ kind, path, handler }); return () => {}; } },
-  logger: console,
-};
-apply(hostCtx, { dataRoot, modelOrigins: ['https://hf-mirror.com', 'https://huggingface.co'], whisperModel, defaultProvider: 'whisper', output: { formats: ['md', 'srt', 'json', 'txt'] } });
-await new Promise((r) => setTimeout(r, 300));
-
-const PREFIX = API_PREFIX;
-const server = createServer((req, res) => {
-  const route = routes.find((r) => r.kind === 'prefix' && (req.url === r.path || req.url.startsWith(`${r.path}/`)));
-  if (!route) { res.statusCode = 404; res.end('no route'); return; }
-  Promise.resolve(route.handler(req, res)).catch((e) => { res.statusCode = 500; res.end(JSON.stringify({ error: { code: e.code, message: e.message, stack: e.stack } })); });
+const { server, base } = await serveHost({
+  records, writable: true, errorStack: true,
+  onToolRegister: (def) => tools.set(def.name, def),
+  config: { dataRoot, modelOrigins: ['https://hf-mirror.com', 'https://huggingface.co'], whisperModel, defaultProvider: 'whisper', output: { formats: ['md', 'srt', 'json', 'txt'] } },
 });
-await new Promise((r) => server.listen(0, '127.0.0.1', r));
-const base = `http://127.0.0.1:${server.address().port}${PREFIX}`;
 
 // ───────────────────────── jsdom page + the exact client.js artifact ─────────────────────────
 const dom = new JSDOM('<!doctype html><html><head></head><body><div id="root"></div></body></html>', {
@@ -149,7 +110,7 @@ check(text().length > 20, `text rendered: ${text().slice(0, 80)}`);
 check(document.querySelector('.stt-root') !== null && document.querySelector('.stt-brand-name')?.textContent === '语音转逐字稿', 'brand header rendered');
 check(document.querySelector('.stt-masthead') !== null && document.querySelector('.stt-drop') !== null, 'masthead and drop zone present');
 check(document.querySelector('.stt-side') !== null, 'job list rendered (empty on a fresh data root)');
-check(document.querySelectorAll('.stt-engine').length === 6, 'six engine cards');
+check(document.querySelectorAll('.stt-engine').length === 8, `engine cards (${document.querySelectorAll('.stt-engine').length})`);
 check(document.querySelectorAll('[style*="--dh-"], .stt-root').length > 0 && getComputedStyle(document.querySelector('.stt-kicker')).letterSpacing !== '', 'stylesheet applied (kicker tracking)');
 check(errors.length === 0, `no errors (${errors.length})`);
 for (const e of errors) console.log(`      ${e.split('\n').slice(0, 4).join('\n      ')}`);
@@ -157,7 +118,7 @@ for (const e of errors) console.log(`      ${e.split('\n').slice(0, 4).join('\n 
 console.log('settings tab');
 document.querySelectorAll('.stt-tab')[1].dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
 await sleep(400);
-check(document.querySelector('.stt-st-nav') !== null && document.querySelectorAll('.stt-st-tab').length === 6 && document.querySelectorAll('.stt-st-nav-group').length === 5, `settings nav rendered (${document.querySelectorAll('.stt-st-tab').length} sections in ${document.querySelectorAll('.stt-st-nav-group').length} groups)`);
+check(document.querySelector('.stt-st-nav') !== null && document.querySelectorAll('.stt-st-tab').length === 5 && document.querySelectorAll('.stt-st-nav-group').length === 4, `settings nav rendered (${document.querySelectorAll('.stt-st-tab').length} sections in ${document.querySelectorAll('.stt-st-nav-group').length} groups)`);
 check(document.querySelector('.stt-st-pane')?.textContent.length > 40, `general section text: ${(document.querySelector('.stt-st-pane')?.textContent ?? '').slice(0, 80)}`);
 check(document.querySelectorAll('.stt-pathfield-btn').length === 1 && !document.body.textContent.includes('ffmpeg 路径'), 'the general page offers the picker for the data directory only');
 const savedDataRoot = document.querySelector('.stt-pathfield input').value;
@@ -169,14 +130,14 @@ check(document.querySelector('.stt-st-foot-dirty') !== null && /已修改/.test(
 // unsaved edits survive switching sections; cancel restores the saved values
 document.querySelectorAll('.stt-st-tab')[4].dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
 await sleep(250);
-check(document.querySelectorAll('.stt-st-tab').length === 6 && document.querySelector('.stt-st-foot-dirty') !== null, 'unsaved marker follows across sections');
+check(document.querySelectorAll('.stt-st-tab').length === 5 && document.querySelector('.stt-st-foot-dirty') !== null, 'unsaved marker follows across sections');
 [...document.querySelectorAll('.stt-st-foot-acts button')].find((el) => el.textContent.trim() === '取消').dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
 await sleep(250);
 check(document.querySelector('.stt-st-foot-dirty') === null, 'cancel clears the save bar');
 document.querySelectorAll('.stt-st-tab')[0].dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
 await sleep(250);
 check(document.querySelectorAll('.stt-pathfield input')[0].value === savedDataRoot, `cancel discards the draft (back to "${savedDataRoot}")`);
-const sectionNames = ['engines', 'diarization', 'output', 'storage', 'advanced'];
+const sectionNames = ['engines', 'diarization', 'storage', 'advanced'];
 for (let i = 0; i < sectionNames.length; i += 1) {
   document.querySelectorAll('.stt-st-tab')[i + 1].dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
   await sleep(250);
@@ -222,7 +183,7 @@ check(rowFor() !== null, 'job row visible');
 check(document.querySelector('.stt-reader') !== null, 'reader opened for the selected job');
 check(document.querySelectorAll('audio').length === 1, `audio elements: ${document.querySelectorAll('audio').length}`);
 check((document.querySelector('.stt-transcript')?.textContent ?? '').includes('说话人'), 'transcript rendered');
-check(document.querySelectorAll('.stt-seg').length > 0 && document.querySelectorAll('.stt-legend-chip').length >= 1, `segments: ${document.querySelectorAll('.stt-seg').length}, legend chips: ${document.querySelectorAll('.stt-legend-chip').length}`);
+check(document.querySelectorAll('.stt-seg').length > 0 && document.querySelectorAll('.stt-legend-chip').length === 0, `segments: ${document.querySelectorAll('.stt-seg').length}, legend chips hidden for a single speaker: ${document.querySelectorAll('.stt-legend-chip').length}`);
 
 console.log('rename a speaker');
 (document.querySelector('.stt-spk'))?.dispatchEvent(new window.MouseEvent('click', { bubbles: true })); // .stt-spk is the button itself — no nested .stt-hit

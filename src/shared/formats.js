@@ -41,7 +41,8 @@ export function renderMarkdown(t, options = {}) {
       if (lines[lines.length - 1] !== '') lines.push('');
       lines.push(timestamps === 'segment' ? `**${name}** \`${formatClock(seg.start)}\`` : `**${name}**`);
     }
-    lines.push(seg.text);
+    // 设置文案承诺「每一句的开始时间」作用于 Markdown：块内每句行首带 [HH:MM:SS]，与 TXT 一致。
+    lines.push(timestamps === 'segment' ? `[${formatClock(seg.start)}] ${seg.text}` : seg.text);
     blockSpeaker = seg.speaker;
     blockStart = seg.end;
   }

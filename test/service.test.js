@@ -3,10 +3,10 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { SttError } from '../src/host/errors.js';
+import { SttError, httpFailure } from '../src/host/errors.js';
 import { SttService } from '../src/host/service.js';
 import { registerTools } from '../src/host/tools.js';
-import { catalogEntry } from '../src/shared/models.js';
+import { DEFAULT_MODELS, catalogEntry } from '../src/shared/models.js';
 
 /* ───────────────────────── H1: removeModel must never touch the models root ───────────────────────── */
 
@@ -177,4 +177,168 @@ test('pump never drops a job whose slot is still held and starts it once freed',
     assert.equal(calls.run, 1);
     releaseRun();
   } finally { await cleanup(); }
+});
+
+/* ───────────────────────── providerModel：默认模型从 DEFAULT_MODELS 派生 ───────────────────────── */
+
+/** Service over a temp root with injectable config/credentials/providers — for providerModel and testProvider probes. */
+async function probeFixture({ config = {}, credentials, providers } = {}) {
+  const dataRoot = await mkdtemp(join(tmpdir(), 'stt-probe-'));
+  const service = new SttService({
+    config, dataRoot, store: {}, models: {}, engine: {}, pipeline: {}, providers: providers ?? new Map(), credentials, log: () => {},
+  });
+  return { service, cleanup: () => rm(dataRoot, { recursive: true, force: true }) };
+}
+
+test('providerModel 按派生规则给出默认模型：whisper 读 config，其余按 DEFAULT_MODELS 键', async () => {
+  const { service, cleanup } = await probeFixture({
+    config: {
+      whisperModel: 'tiny',
+      providers: {
+        whisper: { model: 'large-v3' }, // whisper 分支只读 config.whisperModel，不看 cfg.model
+        paraformer: { model: 'custom-x' }, // DEFAULT_MODELS 命中的键同样不读 cfg.model
+      },
+    },
+  });
+  try {
+    assert.equal(service.providerModel('whisper'), 'tiny');
+    assert.equal(service.providerModel('paraformer'), DEFAULT_MODELS.paraformer);
+    assert.equal(service.providerModel('sensevoice'), DEFAULT_MODELS.sensevoice);
+  } finally { await cleanup(); }
+});
+
+test('providerModel 对无预设默认的 provider 回退到 cfg.model，最终为 null', async () => {
+  const withCfg = await probeFixture({ config: { providers: { openai: { model: 'gpt-4o-mini-transcribe' } } } });
+  try {
+    assert.equal(withCfg.service.providerModel('openai'), 'gpt-4o-mini-transcribe');
+  } finally { await withCfg.cleanup(); }
+  const bare = await probeFixture({ config: { providers: {} } });
+  try {
+    assert.equal(bare.service.providerModel('tencent'), null);
+    assert.equal(bare.service.providerModel('whisper'), undefined); // config.whisperModel 缺失时原样透传 undefined
+  } finally { await bare.cleanup(); }
+});
+
+/* ───────────────────────── 编辑类操作共享 assertEditable 守卫 ───────────────────────── */
+
+test('renameSpeakers/reassignSegments 走同一个 assertEditable 守卫拒绝不可编辑任务', async () => {
+  const { service, cleanup } = await queueFixture();
+  try {
+    const renames = []; const reassigns = [];
+    service.pipeline.renameSpeakers = async (/** @type {any} */ ...args) => { renames.push(args); };
+    service.pipeline.reassignSegmentSpeakers = async (/** @type {any} */ ...args) => { reassigns.push(args); };
+    service.store.get = async (/** @type {string} */ id) => (id === 'nope' ? undefined : { id, state: 'done', provider: 'whisper' });
+    // 未知任务 → not-found；活跃中的任务 → busy，且 pipeline 不得被触达。
+    await assert.rejects(() => service.renameSpeakers('nope', {}), (/** @type {any} */ e) => e.code === 'job/not-found');
+    service.active.set('j1', new AbortController());
+    await assert.rejects(() => service.renameSpeakers('j1', { A: 'B' }), (/** @type {any} */ e) => e.code === 'job/busy');
+    await assert.rejects(() => service.reassignSegments('j1', []), (/** @type {any} */ e) => e.code === 'job/busy');
+    assert.deepEqual(renames, []);
+    assert.deepEqual(reassigns, []);
+    // 空闲的已完成任务放行到 pipeline（queueFixture 的 store.get 默认返回 done/whisper）。
+    await service.renameSpeakers('j2', { A: 'B' });
+    assert.deepEqual(renames, [['j2', { A: 'B' }]]);
+    await service.reassignSegments('j3', [{ id: 1, speaker: 'B' }]);
+    assert.deepEqual(reassigns, [['j3', [{ id: 1, speaker: 'B' }]]]);
+  } finally { await cleanup(); }
+});
+
+test('rediarize 拒绝 failed 终态任务且不翻记录', async () => {
+  const { service, cleanup } = await queueFixture();
+  try {
+    const updates = [];
+    service.store.update = async (/** @type {string} */ id, /** @type {(r: any) => any} */ mutate) => { const next = mutate({ id }); updates.push(next); return next; };
+    service.store.get = async () => ({ id: 'j1', state: 'failed', provider: 'whisper' });
+    await assert.rejects(
+      () => service.rediarize('j1', {}),
+      (/** @type {any} */ e) => e.code === 'job/invalid-state' && e.message === 're-splitting needs a finished job (state is failed)',
+    );
+    assert.equal(updates.length, 0); // 拒绝发生在记录被翻成 diarizing 之前
+  } finally { await cleanup(); }
+});
+
+/* ───────────────────────── testProvider 的鉴权失败分类（httpFailure 映射） ─────────────────────────
+ * openai/dashscope 分支的超时包装为 probeTimeout（共享 raceTimeout，service.js:558），
+ * 401/403→auth-failed 可经 testProvider 用桩 fetch 直接观察。 */
+
+test('httpFailure 把 401/403 归为鉴权失败，其余按状态码分类', () => {
+  for (const status of [401, 403]) {
+    const e = httpFailure(status, `HTTP ${status}`);
+    assert.equal(e.code, 'provider/auth-failed');
+    assert.equal(e.retryable, false);
+  }
+  assert.equal(httpFailure(429, 'HTTP 429').code, 'provider/rate-limited');
+  assert.equal(httpFailure(429, 'HTTP 429').retryable, true);
+  assert.equal(httpFailure(413, 'HTTP 413').code, 'upload/too-large');
+  assert.equal(httpFailure(500, 'HTTP 500').code, 'provider/request-failed');
+  assert.equal(httpFailure(500, 'HTTP 500').retryable, true);
+  assert.equal(httpFailure(404, 'HTTP 404').code, 'provider/request-failed');
+  assert.equal(httpFailure(404, 'HTTP 404').retryable, false);
+});
+
+test('testProvider 对本地 provider 先查 whisper 模型再报引擎端口，未知 provider 直接拒绝', async () => {
+  const statusCalls = [];
+  const { service, cleanup } = await probeFixture({
+    config: { whisperModel: 'small' },
+    providers: new Map([['whisper', { cloud: false }], ['paraformer', { cloud: false }]]),
+  });
+  service.models = { status: async (/** @type {any} */ kind, /** @type {any} */ id) => { statusCalls.push([kind, id]); } };
+  service.engine = { ensure: async () => ({ port: 9 }) };
+  try {
+    assert.deepEqual(await service.testProvider('whisper'), { ok: true, detail: 'engine ready on port 9' });
+    assert.deepEqual(statusCalls, [['whisper', 'small']]); // 只有 whisper 需要模型状态检查
+    statusCalls.length = 0;
+    assert.deepEqual(await service.testProvider('paraformer'), { ok: true, detail: 'engine ready on port 9' });
+    assert.deepEqual(statusCalls, []);
+    await assert.rejects(
+      () => service.testProvider('nope'),
+      (/** @type {any} */ e) => e.code === 'provider/unknown' && /unknown provider/.test(e.message),
+    );
+  } finally { await cleanup(); }
+});
+
+test('testProvider 对 cloud provider 校验凭据存在性', async () => {
+  // 无凭据服务：openai 缺 API Key、volcengine 字段全缺（凭据检查不触达网络）。
+  const bare = await probeFixture({
+    config: { providers: { openai: { baseUrl: 'https://api.example.com/v1' } } },
+    providers: new Map([['openai', { cloud: true }], ['volcengine', { cloud: true }]]),
+  });
+  try {
+    await assert.rejects(
+      () => bare.service.testProvider('openai'),
+      (/** @type {any} */ e) => e.code === 'provider/credentials-missing' && e.message === 'API Key 未设置',
+    );
+    await assert.rejects(
+      () => bare.service.testProvider('volcengine'),
+      (/** @type {any} */ e) => e.code === 'provider/credentials-missing' && e.message === '未设置：API Key',
+    );
+  } finally { await bare.cleanup(); }
+  // 凭据齐全：volcengine 无免费连通性检查，只报"已设置"。
+  const full = await probeFixture({
+    config: { providers: { volcengine: {} } },
+    providers: new Map([['volcengine', { cloud: true }]]),
+    credentials: { async readRecord() { return { kind: 'grant', payload: { apiKey: 'k' } }; } },
+  });
+  try {
+    assert.deepEqual(await full.service.testProvider('volcengine'), { ok: true, detail: '凭据已设置（该服务商无免费连通性检查，提交任务时验证）' });
+  } finally { await full.cleanup(); }
+});
+
+test('testProvider 对 openai/dashscope 的 401/403 经 probeTimeout 后归为鉴权失败', async () => {
+  for (const [id, cfg] of [['openai', { baseUrl: 'https://api.example.com/v1' }], ['dashscope', { baseUrl: 'https://dashscope.aliyuncs.com', model: 'paraformer-zh' }]]) {
+    for (const status of [401, 403]) {
+      const fx = await probeFixture({
+        config: { providers: { [id]: cfg } },
+        providers: new Map([[id, { cloud: true }]]),
+        credentials: { async readRecord() { return { kind: 'grant', payload: { apiKey: 'k' } }; } },
+      });
+      fx.service.pipeline = { fetchImpl: async () => ({ ok: false, status }) };
+      try {
+        await assert.rejects(
+          () => fx.service.testProvider(id),
+          (/** @type {any} */ e) => e.code === 'provider/auth-failed' && e.retryable === false,
+        );
+      } finally { await fx.cleanup(); }
+    }
+  }
 });

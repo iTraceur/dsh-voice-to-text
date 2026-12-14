@@ -20,7 +20,7 @@ export function summarizeJob(job) {
     jobId: job.id, state: job.state, provider: job.provider, model: r.model ?? job.model,
     input: job.input?.name, durationSeconds: r.durationSeconds ?? job.progress?.durationSeconds ?? null,
     speakers: r.speakers ?? null, segments: r.segments ?? null, elapsedMs: r.elapsedMs ?? null,
-    transcriptPath: r.transcriptPath ?? null, outputs: r.outputs ?? [],
+    transcriptPath: r.transcriptPath ?? null,
     error: job.error ? { code: job.error.code, message: job.error.message } : null,
   };
 }
@@ -33,7 +33,7 @@ export function registerTools(ctx, service) {
   ctx.effect(() => tools.register({
     name: 'transcribe_audio',
     description: 'Transcribe a recorded conversation into a speaker-separated transcript (逐字稿). Accepts a local audio/video file path or a public http(s) URL. '
-      + 'By default the call blocks until the transcript is ready (about 0.3–1× the audio length locally) and returns a summary plus the output file paths; read the text itself with get_transcript. '
+      + 'By default the call blocks until the transcript is ready (about 0.3–1× the audio length locally) and returns a summary; read the text itself with get_transcript (md/srt/txt/json, rendered on demand). '
       + 'Cloud engines upload the audio to the named vendor: use them only when the user asked for that engine, and pass confirmCloudUpload=true once the user agreed to the upload. Models are downloaded automatically on first use.',
     parameters: {
       input: { type: 'string', required: true, description: 'Local file path (absolute, or relative to the workspace) of an audio/video recording, or a public http(s) URL (URL inputs only work with cloud engines).' },
@@ -42,8 +42,6 @@ export function registerTools(ctx, service) {
       language: { type: 'string', description: 'Spoken language hint (BCP-47 such as zh, en, ja). Omit to auto-detect.' },
       speakerCount: { type: 'integer', description: 'Number of speakers when known (1–10); omit for automatic estimation.' },
       hotwords: { type: 'array', items: { type: 'string' }, description: 'Names and terms likely to be misrecognised (Chinese only; local Paraformer engine).' },
-      formats: { type: 'array', items: { type: 'string', enum: ['md', 'srt', 'json', 'txt'] }, description: 'Export formats. Default: the configured formats (Markdown).' },
-      outputDir: { type: 'string', description: 'Directory for the transcript files. Default: the configured output directory.' },
       diarization: { type: 'boolean', description: 'Separate speakers (default true). Set false for a single-speaker transcript.' },
       confirmCloudUpload: { type: 'boolean', description: 'Required for cloud engines: true once the user agreed that this recording is uploaded to the vendor. The job is refused (provider/consent-required) without it.' },
       wait: { type: 'boolean', description: 'Wait for completion (default true). With false, return immediately with the jobId and poll with get_transcript.' },
@@ -57,7 +55,6 @@ export function registerTools(ctx, service) {
       const options = {
         provider: args.provider, model: args.model, language: args.language,
         speakerCount: args.speakerCount, hotwords: args.hotwords?.length ? args.hotwords : undefined,
-        formats: args.formats?.length ? args.formats : undefined, outputDir: args.outputDir ? toAbsolute(args.outputDir) : undefined,
         diarization: args.diarization,
         cloudConsent: args.confirmCloudUpload === true ? true : undefined,
       };
@@ -83,7 +80,7 @@ export function registerTools(ctx, service) {
       + 'Large transcripts are truncated to maxChars; read the file at transcriptPath for the rest.',
     parameters: {
       jobId: { type: 'string', description: 'Job id returned by transcribe_audio.' },
-      path: { type: 'string', description: 'Path of a transcript file (.md/.txt/.srt/.json) written earlier, as an alternative to jobId.' },
+      path: { type: 'string', description: 'Path of a transcript file (.md/.txt/.srt/.json) on disk — legacy exports or a job transcript.json — as an alternative to jobId.' },
       format: { type: 'string', enum: ['md', 'txt', 'srt', 'json'], description: 'Format to return (default md).' },
       maxChars: { type: 'number', description: 'Maximum characters to return (default 20000, cap 200000).' },
     },

@@ -3,29 +3,27 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from './api.js';
 import { t } from './i18n.js';
-import { CLOUD_PROVIDERS, OUTPUT_FORMATS, PROVIDER_MODEL_PRESETS, SECRET_SCOPES, defaultSpeakerLabel, diffConfig, providerModelListSupported, set } from '../shared/index.js';
-import { EMBEDDING_OPTIONS, MODEL_CATALOG, entrySize } from '../shared/models.js';
+import { ACTIVE_STATES, CLOUD_ORDER, CLOUD_PROVIDERS, LOCAL_ORDER, PROVIDER_MODEL_PRESETS, SECRET_SCOPES, defaultSpeakerLabel, diffConfig, providerModelListSupported, set } from '../shared/index.js';
+import { EMBEDDING_OPTIONS, MODEL_CATALOG, dedupeByValue, entrySize, normalizeModelPreset } from '../shared/models.js';
 import {
-  Button, Callout, Chips, DiarizationFields, Field, HitOverlay, Icon, Kbd, Meter, ModelField, NumberInput, PathField, Pill, SectionLabel, SecretField, Select, Spinner, SwitchRow, Toggle, bytes, cx, onTablistKeyDown,
+  Button, Callout, Chips, Dialog, DiarizationFields, Field, HitOverlay, Icon, Kbd, Meter, ModelField, NumberInput, PathField, Pill, SectionLabel, SecretField, Select, Spinner, SwitchRow, Toggle, bytes, cx, onRoleArrowNav, onTablistKeyDown,
 } from './components.jsx';
 import { languageOptions } from './Transcript.jsx';
 
 const SECTION_GROUPS = [
   ['st.group.basic', ['general']],
   ['st.group.asr', ['engines', 'diarization']],
-  ['st.group.output', ['output']],
   ['st.group.cloud', ['storage']],
   ['st.group.other', ['advanced']],
 ];
-const SECTION_ICON = { general: 'settings', engines: 'mic', diarization: 'users', output: 'file-text', storage: 'database', advanced: 'wrench' };
+const SECTION_ICON = { general: 'settings', engines: 'mic', diarization: 'users', storage: 'database', advanced: 'wrench' };
 /** Section ids kept from earlier layouts resolve to the section that owns the settings now. */
 const SECTION_ALIASES = { engine: 'engines', models: 'engines', cloud: 'engines' };
 /** Which top-level config keys belong to which section (drives the unsaved dot in the navigation). */
 const SECTION_KEYS = {
-  general: ['dataRoot', 'threads', 'uploadMaxBytes', 'jobs'],
+  general: ['dataRoot', 'threads', 'uploadMaxBytes', 'jobs', 'output'],
   engines: ['defaultProvider', 'defaultLanguage', 'whisperModel', 'whisperPinLanguage', 'paraformer', 'providers'],
   diarization: ['diarization', 'units', 'chunkMaxSeconds'],
-  output: ['output'],
   storage: ['storage'],
   advanced: ['modelOrigins', 'filters'],
 };
@@ -37,6 +35,7 @@ const KEY_LINKS = {
   dashscope: 'https://bailian.console.aliyun.com/cn-beijing/model/settings/api-key',
   volcengine: 'https://console.volcengine.com/speech/app',
   xfyun: 'https://console.xfyun.cn/services/lfasr',
+  tencent: 'https://console.cloud.tencent.com/cam/capi',
 };
 const STORAGE_PRESETS = [
   { value: 'custom', endpoint: '', region: 'us-east-1', forcePathStyle: true },
@@ -48,11 +47,11 @@ const STORAGE_PRESETS = [
   { value: 'minio', endpoint: 'http://127.0.0.1:9000', region: 'us-east-1', forcePathStyle: true },
 ];
 /** All local model kinds; each explains what it is for, when it runs and what happens without it. */
-const MODEL_KINDS = ['whisper', 'paraformer', 'punctuation', 'diarization', 'embedding', 'vad'];
-/** Cloud engines in the order the tray lists them. */
-const CLOUD_ORDER = ['dashscope', 'xfyun', 'volcengine', 'openai'];
+const MODEL_KINDS = ['whisper', 'paraformer', 'sensevoice', 'punctuation', 'diarization', 'embedding', 'vad'];
 /** Model files that belong to one engine (shown under that engine only); the diarization models live on their own page. */
-const ENGINE_MODELS = { local: ['vad'], paraformer: ['paraformer', 'punctuation', 'vad'] };
+const ENGINE_MODELS = { local: ['vad'], paraformer: ['paraformer', 'punctuation', 'vad'], sensevoice: ['sensevoice', 'vad'] };
+/** Model kinds each local engine needs installed (the engine-picker dot reflects this); paraformer/sensevoice share their engine's file list. */
+const ENGINE_MODEL_KINDS = { whisper: ['whisper', 'vad'], paraformer: ENGINE_MODELS.paraformer, sensevoice: ENGINE_MODELS.sensevoice };
 const has = (key) => t(key) !== key;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -273,7 +272,10 @@ export function Settings({ section, onSection, onClose, env, config, providers =
 
   const current = SECTION_ICON[section] ? section : (SECTION_ALIASES[section] ?? 'general');
   const d = draft;
-  const sel = d.defaultProvider ?? 'whisper';
+  // Which engine card is expanded is a view concern; it must not write the default-provider draft
+  // (browsing the settings page used to mark the config dirty and arm the save bar).
+  const [viewSel, setViewSel] = useState(null);
+  const sel = viewSel ?? d.defaultProvider ?? 'whisper';
   const selProvider = providers.find((p) => p.id === sel);
   const selCloud = CLOUD_PROVIDERS.includes(sel);
   const selConfigured = selCloud ? Boolean(selProvider?.credentials?.configured) : true;
@@ -295,7 +297,11 @@ export function Settings({ section, onSection, onClose, env, config, providers =
     setDraft((prev) => { const n = structuredClone(prev); set(n, 'storage.preset', value); if (p) { set(n, 'storage.endpoint', p.endpoint); set(n, 'storage.region', p.region); set(n, 'storage.forcePathStyle', p.forcePathStyle); } return n; });
   };
 
-  const save = async () => {
+  // Writing config restarts the host plugin (DSH restarts it on any field change), which fails
+  // running jobs as `job/interrupted`. When jobs are active, save only after the user accepts that;
+  // a failed poll must not block saving, so the guard stays best-effort.
+  const [restartGuard, setRestartGuard] = useState(null);
+  const doSave = async () => {
     setSaving(true);
     try {
       for (const [scope, fields] of Object.entries(typed)) {
@@ -308,6 +314,14 @@ export function Settings({ section, onSection, onClose, env, config, providers =
       await onSaved?.();
       await loadExtras(4); // the host plugin reloads after a config write; retry until it answers again
     } catch (e) { notify?.(messageOf(e), 'error'); } finally { setSaving(false); }
+  };
+  const save = async () => {
+    if (Object.keys(patch).length) {
+      let active = 0;
+      try { active = ((await api.jobs({ limit: 100 })).jobs ?? []).filter((j) => ACTIVE_STATES.includes(j.state)).length; } catch { /* best-effort guard */ }
+      if (active > 0) { setRestartGuard(active); return; }
+    }
+    await doSave();
   };
   const discard = () => { setDraft(structuredClone(config ?? {})); setTyped({}); };
   const test = async (id) => {
@@ -329,9 +343,9 @@ export function Settings({ section, onSection, onClose, env, config, providers =
       const r = await api.providerModels(id, Object.keys(fields).length ? fields : undefined);
       setLive((x) => ({ ...x, [id]: r }));
       liveFailed.current.delete(id);
-      if (!silent && !r.fetched) notify?.(t('settings.model.noneListed', { total: r.total ?? 0 }), 'info');
+      if (!silent && r.fetched > 0) notify?.(t('settings.model.fetchedToast', { n: r.fetched }), 'ok'); // a 0.2s refresh looks like a no-op otherwise
       return true;
-    } catch (e) { liveFailed.current.add(id); if (!silent) notify?.(messageOf(e), 'error'); return false; } finally { setRefreshing((x) => ({ ...x, [id]: false })); }
+    } catch (e) { liveFailed.current.add(id); setLive((x) => ({ ...x, [id]: { failed: true, errorMessage: messageOf(e) } })); if (!silent) notify?.(messageOf(e), 'error'); return false; } finally { setRefreshing((x) => ({ ...x, [id]: false })); }
   };
   // A vendor's current model list is fetched the first time its engine is selected and its key is configured.
   // A failed auto-fetch is remembered so the effect does not hammer the provider on every render;
@@ -402,13 +416,20 @@ export function Settings({ section, onSection, onClose, env, config, providers =
             <Field label={t('settings.field.jobs.retentionDays')}><NumberInput value={d.jobs?.retentionDays} onChange={(v) => change('jobs.retentionDays', v)} min={0} max={365} placeholder="30" /></Field>
           </div>
         </Block>
+        <Block title={t('settings.export')} desc={t('settings.export.desc')}>
+          <SwitchRow label={t('settings.field.output.timestamps')} help={t('settings.help.timestamps')} on={(d.output?.timestamps ?? 'segment') === 'segment'} onChange={(v) => change('output.timestamps', v ? 'segment' : 'none')} />
+          <SrtSpeakerPrefixField value={d.output?.srtSpeakerPrefix} onChange={(v) => change('output.srtSpeakerPrefix', v, true)} />
+        </Block>
       </>
     );
   } else if (current === 'engines') {
-    const modelOptions = (id) => [...new Set([...(PROVIDER_MODEL_PRESETS[id] ?? []), ...(live[id]?.models ?? [])])];
-    const modelNote = (id) => (live[id]
-      ? t('settings.model.liveNote', { n: live[id].fetched ?? 0, total: live[id].total ?? 0 })
-      : t('settings.model.presetNote'));
+    const modelOptions = (id) => (live[id]?.fetched > 0 ? live[id].models : dedupeByValue((PROVIDER_MODEL_PRESETS[id] ?? []).map(normalizeModelPreset), live[id]?.models ?? [])); // vendor list wins once fetched; presets stay as fallback
+    const modelNote = (id) => {
+      if (!live[id]) return t('settings.model.presetNote');
+      if (live[id].failed) return t('settings.model.failedNote', { message: live[id].errorMessage ?? '' });
+      const n = live[id].fetched ?? 0;
+      return n > 0 ? t('settings.model.liveNote', { n }) : t('settings.model.noLive', { total: live[id].total ?? 0 });
+    };
     const pcOf = (id) => (k, v) => change(`providers.${id}.${k}`, v);
     const cfgOf = (id) => d.providers?.[id] ?? {};
     const byId = (scope) => providers.find((p) => p.id === scope);
@@ -460,13 +481,16 @@ export function Settings({ section, onSection, onClose, env, config, providers =
         </>
       );
       engineModels = ENGINE_MODELS.paraformer;
+    } else if (sel === 'sensevoice') {
+      enginePane = <p className="stt-block-desc">{t('settings.engine.sensevoiceNote')}</p>;
+      engineModels = ENGINE_MODELS.sensevoice;
     } else if (selCloud) {
       const cfg = cfgOf(sel); const pc = pcOf(sel);
       enginePane = (
         <>
           <div className="stt-st-grid">
             <Field label={t('settings.field.provider.baseUrl')} wide><input className="stt-input is-mono" type="text" spellCheck={false} aria-label={t('settings.field.provider.baseUrl')} value={cfg.baseUrl ?? ''} placeholder="https://" onChange={(e) => pc('baseUrl', e.target.value.trim() || undefined)} /></Field>
-            {sel !== 'xfyun' ? (
+            {sel !== 'xfyun' && sel !== 'volcengine' ? ( // volcengine model is fixed to bigmodel (2.0 resource)
               <Field label={t('settings.field.provider.model')} help={t('settings.help.providerModel')} wide>
                 <ModelField ariaLabel={t('settings.field.provider.model')} value={cfg.model} onChange={(v) => pc('model', v)} options={modelOptions(sel)} note={modelNote(sel)}
                   refreshable={providerModelListSupported(sel)} refreshing={Boolean(refreshing[sel])} onRefresh={() => refreshModels(sel)} />
@@ -478,16 +502,12 @@ export function Settings({ section, onSection, onClose, env, config, providers =
                 <Field label={t('settings.field.temperature')} help={t('settings.help.temperature')}><NumberInput value={cfg.temperature ?? 0} onChange={(v) => pc('temperature', v)} min={0} max={1} step={0.1} /></Field>
               </>
             ) : null}
+            {sel === 'dashscope' ? (
+              <Field label={t('settings.field.provider.workspaceId')} help={t('settings.help.workspaceId')}><input className="stt-input is-mono" type="text" spellCheck={false} aria-label={t('settings.field.provider.workspaceId')} value={cfg.workspaceId ?? ''} onChange={(e) => pc('workspaceId', e.target.value.trim() || undefined)} /></Field>
+            ) : null}
             {sel === 'dashscope' && cfg.model === 'paraformer-v2' ? (
               <Field label={t('settings.field.provider.vocabularyId')} help={t('settings.help.vocabularyId')} wide><input className="stt-input is-mono" type="text" spellCheck={false} aria-label={t('settings.field.provider.vocabularyId')} value={cfg.vocabularyId ?? ''} onChange={(e) => pc('vocabularyId', e.target.value.trim() || undefined)} /></Field>
             ) : null}
-            {sel === 'volcengine' ? (
-              <>
-                <Field label={t('settings.field.provider.resourceId')} help={t('settings.help.resourceId')}><input className="stt-input is-mono" type="text" spellCheck={false} aria-label={t('settings.field.provider.resourceId')} value={cfg.resourceId ?? ''} onChange={(e) => pc('resourceId', e.target.value.trim() || undefined)} /></Field>
-                <Field label={t('settings.field.provider.ssdVersion')} help={t('settings.help.ssdVersion')}><input className="stt-input is-mono" type="text" spellCheck={false} aria-label={t('settings.field.provider.ssdVersion')} value={cfg.ssdVersion ?? ''} onChange={(e) => pc('ssdVersion', e.target.value.trim() || undefined)} /></Field>
-              </>
-            ) : null}
-            {sel === 'xfyun' ? <Field label={t('settings.field.provider.roleType')} help={t('settings.help.roleType')}><input className="stt-input is-mono" type="text" spellCheck={false} aria-label={t('settings.field.provider.roleType')} value={cfg.roleType ?? ''} onChange={(e) => pc('roleType', e.target.value.trim() || undefined)} /></Field> : null}
           </div>
           <div className="stt-creds">
             <SectionLabel>{t('settings.credentials', { name: t(`engine.${sel}`) })}</SectionLabel>
@@ -512,17 +532,32 @@ export function Settings({ section, onSection, onClose, env, config, providers =
         {KEY_LINKS[sel] ? <ExtLink href={KEY_LINKS[sel]}>{t('settings.getKey', { name: t(`engine.${sel}`) })}</ExtLink> : null}
       </>
     );
+    // Arrow keys walk the engine cards (WAI-ARIA radio pattern): focus roves across the radios,
+    // Enter/Space selects — selection handled on each card, movement on the group container.
+    const onPickerGroupKeyDown = (/** @type {any} */ e) => onRoleArrowNav(e, { role: 'radio', vertical: true });
     const picker = (id) => {
       const p = byId(id);
       if (!p) return null;
-      const on = p.id === sel;
-      const ready = p.cloud ? Boolean(p.credentials?.configured) : true;
+      const on = p.id === sel; // expanded card = view selection, not the default-provider draft
+      const isDefault = p.id === (d.defaultProvider ?? 'whisper');
+      const ready = p.cloud
+        ? Boolean(p.credentials?.configured)
+        : ENGINE_MODEL_KINDS[p.id]?.every((kind) => models.some((m) => m.kind === kind && m.installed)) ?? true;
       return (
-        <button key={p.id} type="button" role="radio" aria-checked={on ? 'true' : 'false'} className={cx('stt-picker', on && 'is-on')} onClick={() => change('defaultProvider', p.id)}
-          title={p.cloud && !ready ? t('settings.credential.notConfigured') : undefined}>
-          <span className="stt-picker-top"><strong>{t(`engine.${p.id}`)}</strong>{ready ? <i className="stt-picker-dot is-ready" /> : <i className="stt-picker-dot is-warn" />}</span>
+        // A div, not a button: the card hosts a nested "set as default" control, which <button> cannot legally contain.
+        // aria-checked follows the viewed card (`on`), not the default draft — the nested button owns that decision.
+        <div key={p.id} role="radio" tabIndex={on ? 0 : -1} aria-checked={on ? 'true' : 'false'} className={cx('stt-picker', on && 'is-on')}
+          onClick={() => setViewSel(id)}
+          onKeyDown={(e) => {
+            if (e.target !== e.currentTarget) return; // the nested set-default button keeps its own keys
+            if (e.key === ' ' || e.key === 'Enter') { e.preventDefault(); setViewSel(id); }
+          }}
+          title={!ready ? (p.cloud ? t('settings.credential.notConfigured') : t('settings.models.notInstalled')) : undefined}>
+          <span className="stt-picker-top"><strong>{t(`engine.${p.id}`)}</strong>{ready ? <i className="stt-picker-dot is-ready" /> : <i className="stt-picker-dot is-warn" />}{isDefault
+            ? <span className="stt-picker-default">{t('settings.engine.isDefault')}</span>
+            : <button type="button" className="stt-picker-setdefault" onClick={(e) => { e.stopPropagation(); change('defaultProvider', p.id); }}>{t('settings.engine.setDefault')}</button>}</span>
           <small>{t(`engine.${p.id}.desc`)}</small>
-        </button>
+        </div>
       );
     };
     const settingsCard = (
@@ -551,8 +586,8 @@ export function Settings({ section, onSection, onClose, env, config, providers =
     // them (a tab click also selects the first engine of that group, so the card is never empty).
     const eeTabs = (
       <div className="stt-tabs" role="tablist" aria-label={t('st.engines')} onKeyDown={onTablistKeyDown}>
-        <button type="button" role="tab" aria-selected={!selCloud} className={cx('stt-tab', !selCloud && 'is-on')} onClick={() => { if (selCloud) change('defaultProvider', 'whisper'); }}>{t('settings.engine.group.local')}</button>
-        <button type="button" role="tab" aria-selected={selCloud} className={cx('stt-tab', selCloud && 'is-on')} onClick={() => { if (!selCloud) change('defaultProvider', 'dashscope'); }}>{t('settings.engine.group.cloud')}</button>
+        <button type="button" role="tab" aria-selected={!selCloud} className={cx('stt-tab', !selCloud && 'is-on')} onClick={() => { if (selCloud) setViewSel('whisper'); }}>{t('settings.engine.group.local')}</button>
+        <button type="button" role="tab" aria-selected={selCloud} className={cx('stt-tab', selCloud && 'is-on')} onClick={() => { if (!selCloud) setViewSel('dashscope'); }}>{t('settings.engine.group.cloud')}</button>
       </div>
     );
     pane = (
@@ -560,12 +595,12 @@ export function Settings({ section, onSection, onClose, env, config, providers =
         {eeTabs}
         {selCloud ? (
           <Block>
-            <div className="stt-pickers" role="radiogroup" aria-label={t('settings.engine.group.cloud')}>{CLOUD_ORDER.map(picker)}</div>
+            <div className="stt-pickers" role="radiogroup" aria-label={t('settings.engine.group.cloud')} onKeyDown={onPickerGroupKeyDown}>{CLOUD_ORDER.map(picker)}</div>
             {settingsCard}
           </Block>
         ) : (
           <Block>
-            <div className="stt-pickers" role="radiogroup" aria-label={t('settings.engine.group.local')}>{['whisper', 'paraformer'].map(picker)}</div>
+            <div className="stt-pickers" role="radiogroup" aria-label={t('settings.engine.group.local')} onKeyDown={onPickerGroupKeyDown}>{LOCAL_ORDER.map(picker)}</div>
             {settingsCard}
             {modelsBlock}
           </Block>
@@ -606,17 +641,6 @@ export function Settings({ section, onSection, onClose, env, config, providers =
             <ModelRows models={models} onAction={modelAction} kinds={['diarization', 'embedding']} />
           </Block>
         ) : null}
-      </>
-    );
-  } else if (current === 'output') {
-    pane = (
-      <>
-        <Field label={t('settings.field.output.formats')} help={t('settings.help.formats')} wide>
-          <Chips multiple value={d.output?.formats ?? []} onChange={(v) => change('output.formats', v)} options={OUTPUT_FORMATS.map((f) => ({ value: f, label: t(`format.${f}.label`) }))} ariaLabel={t('settings.field.output.formats')} />
-        </Field>
-        <Field label={t('settings.field.output.dir')} help={t('settings.help.outputDir')} wide><PathField ariaLabel={t('settings.field.output.dir')} value={d.output?.dir} placeholder={env?.outputsDir ?? ''} onChange={(v) => change('output.dir', v)} /></Field>
-        <SwitchRow label={t('settings.field.output.timestamps')} help={t('settings.help.timestamps')} on={(d.output?.timestamps ?? 'segment') === 'segment'} onChange={(v) => change('output.timestamps', v ? 'segment' : 'none')} />
-        <SrtSpeakerPrefixField value={d.output?.srtSpeakerPrefix} onChange={(v) => change('output.srtSpeakerPrefix', v, true)} />
       </>
     );
   } else if (current === 'storage') {
@@ -692,7 +716,7 @@ export function Settings({ section, onSection, onClose, env, config, providers =
         ))}
         <div className="stt-st-nav-foot">
           <span className="stt-st-nav-label">{t('settings.version')}</span>
-          <span className="stt-mono">dsh-voice-to-text 0.1.0</span>
+          <span className="stt-mono">{env?.version ? `dsh-voice-to-text ${env.version}` : 'dsh-voice-to-text'}</span>
         </div>
       </nav>
 
@@ -717,6 +741,16 @@ export function Settings({ section, onSection, onClose, env, config, providers =
           <Button variant="primary" icon="check" onClick={save} disabled={!dirty || saving}>{saving ? <Spinner /> : null}{saving ? t('common.saving') : t('settings.save')}</Button>
         </div>
       </footer>
+
+      {restartGuard != null ? (
+        <Dialog title={t('settings.restartGuardTitle')} onClose={() => setRestartGuard(null)} width={440}
+          foot={<>
+            <Button onClick={() => setRestartGuard(null)}>{t('common.cancel')}</Button>
+            <Button variant="primary" icon="check" onClick={() => { setRestartGuard(null); doSave(); }}>{t('settings.restartGuardConfirm')}</Button>
+          </>}>
+          <p className="stt-dialog-desc">{t('settings.restartGuardDesc', { n: restartGuard })}</p>
+        </Dialog>
+      ) : null}
     </div>
   );
 }

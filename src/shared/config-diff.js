@@ -7,7 +7,7 @@ export const set = (obj, path, value, keepEmpty = false) => {
   if (value === undefined || (value === '' && !keepEmpty)) delete o[last]; else o[last] = value;
 };
 
-/** Array compare is order-insensitive: settings arrays (e.g. output.formats) are set-valued, and the
+/** Array compare is order-insensitive: settings arrays (e.g. filters.hallucinationPhrases) are set-valued, and the
  * UI chips preserve option order, so a reordered draft must not read as a change. Items are
  * serialized individually so nested objects sort deterministically. */
 const stable = (/** @type {unknown} */ v) => (Array.isArray(v)
@@ -18,6 +18,12 @@ const stable = (/** @type {unknown} */ v) => (Array.isArray(v)
 export function diffConfig(base, draft) {
   const out = {};
   const walk = (b, d, target) => {
+    // Keys present in the saved config but deleted from the draft must surface in the patch as
+    // `null` (mergeConfig reads that as "remove") — otherwise clearing a field is indistinguishable
+    // from "no change" and the save bar stays disabled (set() deletes cleared keys).
+    for (const [k, bv] of Object.entries(b ?? {})) {
+      if (!(k in (d ?? {})) && bv !== undefined) target[k] = null;
+    }
     for (const [k, v] of Object.entries(d ?? {})) {
       const bv = b?.[k];
       if (v && typeof v === 'object' && !Array.isArray(v)) { const sub = {}; walk(bv, v, sub); if (Object.keys(sub).length) target[k] = sub; }

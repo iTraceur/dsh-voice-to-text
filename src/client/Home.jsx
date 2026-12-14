@@ -2,7 +2,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { api } from './api.js';
 import { t } from './i18n.js';
-import { CLOUD_PROVIDERS, OUTPUT_FORMATS } from '../shared/index.js';
+import { CLOUD_ORDER, CLOUD_PROVIDERS, LOCAL_ORDER } from '../shared/index.js';
 import { Button, Callout, Chips, Field, HitOverlay, Icon, IconButton, Meter, NumberInput, SectionLabel, Select, Spinner, Toggle, bytes, clock, cx, dateLong, stamp, engineLabel} from './components.jsx';
 import { languageOptions } from './Transcript.jsx';
 
@@ -30,9 +30,7 @@ export function relayFor(provider, config, env) {
   return env?.aliyunTemp === false ? 'none' : 'aliyun';
 }
 
-const CLOUD_ORDER = ['dashscope', 'xfyun', 'volcengine', 'openai'];
-
-const PROVIDER_ICON = { local: 'cpu', paraformer: 'cpu', openai: 'cloud', dashscope: 'cloud', volcengine: 'cloud', xfyun: 'cloud' };
+const PROVIDER_ICON = { local: 'cpu', paraformer: 'cpu', sensevoice: 'cpu', openai: 'cloud', dashscope: 'cloud', volcengine: 'cloud', tencent: 'cloud', xfyun: 'cloud' };
 export const providerIcon = (id) => PROVIDER_ICON[id] ?? 'wave';
 
 /* ───────────────────── masthead ───────────────────── */
@@ -57,7 +55,7 @@ function RecentCard({ job, onOpen }) {
 }
 
 function Masthead({ jobs, onOpen }) {
-  const latest = useMemo(() => jobs.find((j) => j.state === 'done' && j.result?.outputs?.length), [jobs]);
+  const latest = useMemo(() => jobs.find((j) => j.state === 'done'), [jobs]);
   const total = useMemo(() => jobs.reduce((acc, j) => acc + (Number(j.result?.durationSeconds) || 0), 0), [jobs]);
   const now = new Date();
   return (
@@ -111,8 +109,8 @@ export function pct(job) {
 
 /* ───────────────────── composer ───────────────────── */
 const CLOUD_RANK = (/** @type {string} */ id) => { const i = CLOUD_ORDER.indexOf(id); return i < 0 ? CLOUD_ORDER.length : i; };
-/** Local engines first, then the cloud engines in the order the settings page shows them. */
-const rank = (/** @type {any} */ p) => (p.cloud ? CLOUD_ORDER.length + CLOUD_RANK(p.id) : 0);
+const LOCAL_RANK = (/** @type {string} */ id) => { const i = LOCAL_ORDER.indexOf(id); return i < 0 ? LOCAL_ORDER.length : i; };
+const rank = (/** @type {any} */ p) => (p.cloud ? CLOUD_ORDER.length + CLOUD_RANK(p.id) : LOCAL_RANK(p.id));
 function EngineGroup({ title, items, value, onChange }) {
   if (items.length === 0) return null;
   return (
@@ -212,7 +210,6 @@ function Composer({ draft, setDraft, providers, config, env, uploading, onPickFi
                 {draft.diarization ? <Field label={t('option.speakers')} help={t('option.speakers.help')}><NumberInput value={draft.speakers} onChange={(v) => setDraft((d) => ({ ...d, speakers: v }))} min={1} max={50} placeholder={t('option.speakers.auto')} /></Field> : null}
               </div>
             ) : null}
-            <Field label={t('option.formats')} className="is-wide"><Chips multiple value={draft.formats} onChange={(v) => setDraft((d) => ({ ...d, formats: v.length ? v : ['md'] }))} options={OUTPUT_FORMATS.map((f) => ({ value: f, label: t(`format.${f}.label`) }))} ariaLabel={t('option.formats')} size="sm" /></Field>
           </div>
           {isPara ? (
             <Field label={t('option.hotwords')} help={t('option.hotwords.help')} className="is-wide">
@@ -278,6 +275,10 @@ export function Home({ jobs, config, providers, env, draft, setDraft, uploading,
   );
 }
 
+// Catalog kinds whose model download belongs to the transcription step; the rest (vad,
+// diarization, embedding) load inside diarizing.
+const ASR_KINDS = new Set(['whisper', 'paraformer', 'sensevoice', 'punctuation']);
+
 /* ───────────────────── stage card (job in flight) ───────────────────── */
 export function Progress({ job, onCancel }) {
   const cloud = CLOUD_PROVIDERS.includes(job.provider);
@@ -288,8 +289,9 @@ export function Progress({ job, onCancel }) {
   const rediar = Boolean(job.rediarizing);
   const diar = rediar || (!cloud && job.request?.diarization !== false);
   const phases = useMemo(() => rediar ? ['diarizing'] : ['probing', 'decoding', ...(cloud ? ['uploading'] : []), ...(diar ? ['diarizing'] : []), 'transcribing', 'merging', 'exporting'], [cloud, diar, rediar]);
-  // Model downloads happen inside a step: recognition models belong to transcribing, the rest to diarizing.
-  const asrDownload = /whisper|paraformer|punct/i.test(job.progress?.model ?? '');
+  // Model downloads happen inside a step: the host tags each download with the catalog kind, ASR
+  // kinds belong to transcribing, the rest (vad/diarization/embedding) to diarizing.
+  const asrDownload = ASR_KINDS.has(job.progress?.kind ?? '');
   const cur = phase === 'queued' ? -1 : phase === 'downloading' ? Math.max(0, phases.indexOf(diar && !asrDownload ? 'diarizing' : 'transcribing')) : phases.indexOf(phase);
   const started = job.timings?.startedAt ?? job.timings?.queuedAt ?? job.createdAt;
   const ended = job.timings?.finishedAt;
@@ -350,12 +352,12 @@ export function Failed({ job, onRetry, onRemove, onBack, resultAvailable, onOpen
     <div className="stt-stage-wrap">
       <section className={cx('stt-stage', 'is-failed', cancelled && 'is-cancelled')}>
         <span className="stt-fail-glyph"><Icon name={cancelled ? 'minus' : 'alert'} size={22} strokeWidth={1.6} /></span>
-        <div className={cx('stt-kicker', !cancelled && 'is-bad')}>{cancelled ? t('stage.cancelled') : t('stage.failed', { code })}</div>
+        <div className={cx('stt-kicker', !cancelled && 'is-bad')}>{cancelled ? t('stage.cancelled', { code }) : t('stage.failed', { code })}</div>
         <h1 className="stt-display is-sm">{job.error?.message || t('stage.cancelledTitle')}</h1>
         <div className="stt-meta"><span>{job.input?.name || job.id}</span>{job.input?.size ? <span>{bytes(job.input.size)}</span> : null}<span>{stamp(job.updatedAt)}</span></div>
         {hint !== `error.hint.${code}` ? <p className="stt-fail-hint">{hint}</p> : null}
         {resultAvailable && onOpenResult ? <p className="stt-fail-hint"><button type="button" className="stt-link" onClick={onOpenResult}>{t('failed.viewTranscript')}</button></p> : null}
-        {details ? <pre className="stt-fail-details">{details}</pre> : null}
+        {details && details !== '{}' ? <pre className="stt-fail-details">{details}</pre> : null}
         <div className="stt-stage-actions">
           <Button onClick={onBack} icon="arrow-left">{t('common.back')}</Button>
           <div className="stt-stage-actions-end">

@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { guessLanguage, alignSegmentsToTurns, buildChunks, buildUnits, charTimeMap, filterHallucinations, groupWords, normalizeTurns, renumberSpeakers, sentencesFromWords, smoothTimestamps, smoothTurns, syntheticTimestamps, wordsFromTokens } from '../src/shared/align.js';
+import { guessLanguage, alignSegmentsToTurns, buildChunks, buildUnits, charTimeMap, filterHallucinations, groupSpeakerTurns, groupWords, mergeAdjacentSentences, normalizeTurns, renumberSpeakers, sentencesFromWords, smoothTimestamps, smoothTurns, syntheticTimestamps, wordsFromTokens } from '../src/shared/align.js';
 
 const vad = (...pairs) => pairs.map(([start, end]) => ({ start, end }));
 
@@ -139,8 +139,10 @@ test('filterHallucinations drops listed phrases and repeated lines', () => {
     { start: 1, end: 2, text: '谢谢观看' }, { start: 2, end: 3, text: '谢谢观看' }, { start: 3, end: 4, text: '谢谢观看。' }, { start: 4, end: 5, text: '谢谢观看' }, { start: 5, end: 6, text: '谢谢观看' },
     { start: 6, end: 7, text: 'hello' },
   ];
+  // Phrase matching is EXACT on the punctuation-stripped text: a sentence merely containing the
+  // phrase (like the Amara credit line) survives — only a segment that IS the phrase is dropped.
   const out = filterHallucinations(segs, { phrases: ['Amara.org'], repeatLimit: 4 });
-  assert.deepEqual(out.map((s) => s.text), ['hello']);
+  assert.deepEqual(out.map((s) => s.text), ['字幕由Amara.org社区提供', 'hello']);
 });
 
 test('smoothTimestamps removes small overlaps; renumberSpeakers numbers by first appearance', () => {
@@ -271,4 +273,244 @@ test('smoothTurns short-turn rule: a containing neighbour wins via gp = -1', () 
   assert.equal(out[0].speaker, 's0');
   assert.equal(out[0].end, 8);
   assert.equal(out[1].speaker, 's2');
+});
+
+// —— mergeAdjacent 内核之 mergeAdjacentSentences(句子完整性合并)——
+
+test('mergeAdjacentSentences 合并同 speaker 的断句片段并拼接文本', () => {
+  const out = mergeAdjacentSentences([
+    { start: 0, end: 2, speaker: 'spk_0', text: '今天天气' },
+    { start: 2.5, end: 3.5, speaker: 'spk_0', text: '真的很好' },
+  ]);
+  // 文本直接拼接,end 取两段最大值;两段都无置信度 → 结果不携带该键
+  assert.deepEqual(out, [{ start: 0, end: 3.5, speaker: 'spk_0', text: '今天天气真的很好' }]);
+  // 后段完全落在前段之内:end 仍取 max(前段 end)
+  const nested = mergeAdjacentSentences([
+    { start: 0, end: 2, speaker: 'spk_0', text: '今天天气' },
+    { start: 1.5, end: 1.9, speaker: 'spk_0', text: '真的很好' },
+  ]);
+  assert.equal(nested[0].end, 2);
+});
+
+test('mergeAdjacentSentences 在句末标点后停止合并,分号与逗号不拦截', () => {
+  const speaker = 'spk_0';
+  const stopped = mergeAdjacentSentences([
+    { start: 0, end: 1, speaker, text: '今天天气很好。' },
+    { start: 1, end: 2, speaker, text: '我们出发' },
+  ]);
+  assert.deepEqual(stopped.map((s) => s.text), ['今天天气很好。', '我们出发']);
+  // 闭引号跟在句末标点之后同样拦截(MERGE_END 的收尾字符类)
+  const quoted = mergeAdjacentSentences([
+    { start: 0, end: 1, speaker, text: '他说：“很好。”' },
+    { start: 1, end: 2, speaker, text: '我们出发' },
+  ]);
+  assert.deepEqual(quoted.map((s) => s.text), ['他说：“很好。”', '我们出发']);
+  // 分号读作同一句内的停顿,不拦截
+  const semicolon = mergeAdjacentSentences([
+    { start: 0, end: 1, speaker, text: '先说这里；' },
+    { start: 1, end: 2, speaker, text: '接着说' },
+  ]);
+  assert.deepEqual(semicolon.map((s) => s.text), ['先说这里；接着说']);
+  // 逗号同理
+  const comma = mergeAdjacentSentences([
+    { start: 0, end: 1, speaker, text: '今天天气很好，' },
+    { start: 1, end: 2, speaker, text: '我们出发' },
+  ]);
+  assert.deepEqual(comma.map((s) => s.text), ['今天天气很好，我们出发']);
+});
+
+test('mergeAdjacentSentences 的 gap 边界为 0.8 秒', () => {
+  const atLimit = mergeAdjacentSentences([
+    { start: 0, end: 1, speaker: 'spk_0', text: '前半句' },
+    { start: 1.8, end: 2.8, speaker: 'spk_0', text: '后半句' },
+  ]);
+  assert.equal(atLimit.length, 1); // gap 恰为 0.8(≤)仍合并
+  const overLimit = mergeAdjacentSentences([
+    { start: 0, end: 1, speaker: 'spk_0', text: '前半句' },
+    { start: 1.81, end: 2.81, speaker: 'spk_0', text: '后半句' },
+  ]);
+  assert.equal(overLimit.length, 2); // gap 超过 0.8 → 不合并
+});
+
+test('mergeAdjacentSentences 超 7 秒的合并结果在逗号处重切并保留 speaker 与词级时间', () => {
+  const out = mergeAdjacentSentences([
+    { start: 0, end: 4, speaker: 'spk_0', text: '第一段话很长，', words: [{ w: '第一段话', s: 0, e: 2 }, { w: '很长', s: 2, e: 4 }] },
+    { start: 4, end: 8, speaker: 'spk_0', text: '第二段话也很长', words: [{ w: '第二段话', s: 4, e: 6 }, { w: '也很长', s: 6, e: 8 }] },
+  ]);
+  // 合并后 8 秒 > maxSeconds 7:经 shortenSentence 在 CLAUSE_END(逗号)处按字符比例重切,
+  // 词级时间按归属落回各段(piece1 [0,4) 拿前两词,piece2 [4,8) 拿后两词)
+  assert.deepEqual(out, [
+    { start: 0, end: 4, text: '第一段话很长，', speaker: 'spk_0', words: [{ w: '第一段话', s: 0, e: 2 }, { w: '很长', s: 2, e: 4 }] },
+    { start: 4, end: 8, text: '第二段话也很长', speaker: 'spk_0', words: [{ w: '第二段话', s: 4, e: 6 }, { w: '也很长', s: 6, e: 8 }] },
+  ]);
+});
+
+test('mergeAdjacentSentences 合并后取最弱置信度', () => {
+  const weakerRight = mergeAdjacentSentences([
+    { start: 0, end: 1, speaker: 'spk_0', text: '前半', speakerConfidence: 0.9 },
+    { start: 1, end: 2, speaker: 'spk_0', text: '后半', speakerConfidence: 0.4 },
+  ]);
+  assert.equal(weakerRight[0].speakerConfidence, 0.4);
+  const weakerLeft = mergeAdjacentSentences([
+    { start: 0, end: 1, speaker: 'spk_0', text: '前半', speakerConfidence: 0.4 },
+    { start: 1, end: 2, speaker: 'spk_0', text: '后半', speakerConfidence: 0.9 },
+  ]);
+  assert.equal(weakerLeft[0].speakerConfidence, 0.4);
+  // 链式合并持续取最弱:0.9+0.4 → 0.4,再并入 0.5 仍是 0.4
+  const chained = mergeAdjacentSentences([
+    { start: 0, end: 1, speaker: 'spk_0', text: '前半', speakerConfidence: 0.9 },
+    { start: 1, end: 2, speaker: 'spk_0', text: '后半', speakerConfidence: 0.4 },
+    { start: 2, end: 3, speaker: 'spk_0', text: '收尾', speakerConfidence: 0.5 },
+  ]);
+  assert.equal(chained[0].speakerConfidence, 0.4);
+  // 两段都未知 → 合并结果不携带该键(undefined 不是 0)
+  const none = mergeAdjacentSentences([
+    { start: 0, end: 1, speaker: 'spk_0', text: '前半' },
+    { start: 1, end: 2, speaker: 'spk_0', text: '后半' },
+  ]);
+  assert.equal('speakerConfidence' in none[0], false);
+});
+
+test('mergeAdjacentSentences 不合并 ambiguous 段且标记保留', () => {
+  const leftAmbiguous = mergeAdjacentSentences([
+    { start: 0, end: 1, speaker: 'spk_0', text: '前半', ambiguous: true },
+    { start: 1, end: 2, speaker: 'spk_0', text: '后半' },
+  ]);
+  assert.equal(leftAmbiguous.length, 2);
+  assert.equal(leftAmbiguous[0].ambiguous, true);
+  const rightAmbiguous = mergeAdjacentSentences([
+    { start: 0, end: 1, speaker: 'spk_0', text: '前半' },
+    { start: 1, end: 2, speaker: 'spk_0', text: '后半', ambiguous: true },
+  ]);
+  assert.equal(rightAmbiguous.length, 2);
+  assert.equal(rightAmbiguous[1].ambiguous, true);
+});
+
+test('mergeAdjacentSentences 拼接 words 且英文单词间补空格', () => {
+  const both = mergeAdjacentSentences([
+    { start: 0, end: 1, speaker: 'spk_0', text: 'hello', words: [{ w: 'hello', s: 0, e: 1 }] },
+    { start: 1.2, end: 2, speaker: 'spk_0', text: 'world', words: [{ w: 'world', s: 1.2, e: 2 }] },
+  ]);
+  // 两侧都是字母数字 → 连接处补空格;words 按顺序拼接
+  assert.equal(both[0].text, 'hello world');
+  assert.deepEqual(both[0].words, [{ w: 'hello', s: 0, e: 1 }, { w: 'world', s: 1.2, e: 2 }]);
+  assert.equal(both[0].end, 2);
+  // 只有一方带 words:缺的一侧按空列表拼入
+  const oneSide = mergeAdjacentSentences([
+    { start: 3, end: 4, speaker: 'spk_1', text: '前半' },
+    { start: 4, end: 5, speaker: 'spk_1', text: '后半', words: [{ w: '后半', s: 4, e: 5 }] },
+  ]);
+  assert.deepEqual(oneSide[0], { start: 3, end: 5, speaker: 'spk_1', text: '前半后半', words: [{ w: '后半', s: 4, e: 5 }] });
+});
+
+// —— 两个适配在同一输入下的行为差异 ———
+
+test('对比:句末标点下 mergeAdjacentSentences 拆开而 groupSpeakerTurns 合并', () => {
+  const segs = [
+    { start: 0, end: 2, speaker: 'spk_0', text: '今天天气很好。' },
+    { start: 2.5, end: 3.5, speaker: 'spk_0', text: '我们出发吧。' },
+  ];
+  // 句子合并:前段以句号收尾 → 停止
+  assert.deepEqual(mergeAdjacentSentences(segs).map((s) => s.text), ['今天天气很好。', '我们出发吧。']);
+  // 说话人分组:不查标点 → 合成一个块
+  assert.deepEqual(groupSpeakerTurns(segs), [
+    { start: 0, end: 3.5, speaker: 'spk_0', text: '今天天气很好。我们出发吧。' },
+  ]);
+});
+
+test('对比:12 秒长块 groupSpeakerTurns 整块保留而 mergeAdjacentSentences 重切', () => {
+  const segs = [
+    { start: 0, end: 5, speaker: 'spk_0', text: '前半句很长，有停顿，' },
+    { start: 5, end: 12, speaker: 'spk_0', text: '后半句也不短' },
+  ];
+  // 说话人分组:并集恰 12 秒(≤ maxSeconds 12),不重切 → 整块保留
+  assert.deepEqual(groupSpeakerTurns(segs), [
+    { start: 0, end: 12, speaker: 'spk_0', text: '前半句很长，有停顿，后半句也不短' },
+  ]);
+  // 句子合并:同样合并但 12 秒 > 7 → 在两处逗号按字符比例切成三段
+  assert.deepEqual(mergeAdjacentSentences(segs), [
+    { start: 0, end: 4.5, text: '前半句很长，', speaker: 'spk_0' },
+    { start: 4.5, end: 7.5, text: '有停顿，', speaker: 'spk_0' },
+    { start: 7.5, end: 12, text: '后半句也不短', speaker: 'spk_0' },
+  ]);
+});
+
+test('对比:超 maxSeconds 时 groupSpeakerTurns 拒绝合并而 mergeAdjacentSentences 均分重切', () => {
+  const segs = [
+    { start: 0, end: 6, speaker: 'spk_0', text: '前半部分' },
+    { start: 6.2, end: 13, speaker: 'spk_0', text: '后半部分' },
+  ];
+  // 说话人分组:resplit=false,并集 13 秒 > 12 → 直接拒绝合并,原样保留
+  assert.deepEqual(groupSpeakerTurns(segs), [
+    { start: 0, end: 6, speaker: 'spk_0', text: '前半部分' },
+    { start: 6.2, end: 13, speaker: 'spk_0', text: '后半部分' },
+  ]);
+  // 句子合并:先合并成 13 秒,无逗号 → 按字符数均分为两段(n=2,每段 4 字)
+  assert.deepEqual(mergeAdjacentSentences(segs), [
+    { start: 0, end: 6.5, text: '前半部分', speaker: 'spk_0' },
+    { start: 6.5, end: 13, text: '后半部分', speaker: 'spk_0' },
+  ]);
+});
+
+test('groupSpeakerTurns 的 gap 边界为 2 秒,跨 speaker 与 ambiguous 不合并', () => {
+  const atLimit = groupSpeakerTurns([
+    { start: 0, end: 2, speaker: 'spk_0', text: '第一句。' },
+    { start: 4, end: 5, speaker: 'spk_0', text: '第二句。' },
+  ]);
+  assert.equal(atLimit.length, 1); // gap 恰为 2(≤)仍合并,句末标点不拦截
+  const overLimit = groupSpeakerTurns([
+    { start: 0, end: 2, speaker: 'spk_0', text: '第一句。' },
+    { start: 4.1, end: 5.1, speaker: 'spk_0', text: '第二句。' },
+  ]);
+  assert.equal(overLimit.length, 2);
+  const crossSpeaker = groupSpeakerTurns([
+    { start: 0, end: 2, speaker: 'spk_0', text: '我的话' },
+    { start: 2, end: 3, speaker: 'spk_1', text: '你的话' },
+  ]);
+  assert.equal(crossSpeaker.length, 2); // 跨 speaker 永不合并且原样保留
+  const ambiguous = groupSpeakerTurns([
+    { start: 0, end: 2, speaker: 'spk_0', text: '存疑的一段', ambiguous: true },
+    { start: 2, end: 3, speaker: 'spk_0', text: '下一段' },
+  ]);
+  assert.equal(ambiguous.length, 2); // ambiguous 段不合并且标记保留
+  assert.equal(ambiguous[0].ambiguous, true);
+});
+
+// —— filterHallucinations 补充语义(整段截断/按 speaker 计数/归一化匹配)———
+
+test('filterHallucinations 连续重复达 repeatLimit 时丢弃整段 run', () => {
+  const segs = (n) => [
+    { start: 0, end: 1, speaker: 'spk_0', text: '开头' },
+    ...Array.from({ length: n }, (_, i) => ({ start: 1 + i, end: 2 + i, speaker: 'spk_0', text: '循环' })),
+    { start: 1 + n, end: 2 + n, speaker: 'spk_0', text: '结尾' },
+  ];
+  // 三连重复触发上限:连同先前已 push 进输出的两条一起截断(out.length = runStart),只留 run 前后内容
+  assert.deepEqual(filterHallucinations(segs(3), { repeatLimit: 3 }).map((s) => s.text), ['开头', '结尾']);
+  // 只有两条时不触发(limit 3),原样保留
+  assert.deepEqual(filterHallucinations(segs(2), { repeatLimit: 3 }).map((s) => s.text), ['开头', '循环', '循环', '结尾']);
+  // repeatLimit 有下限 2:传 0 也按 2 处理,两条重复即整段截断
+  assert.deepEqual(filterHallucinations(segs(2), { repeatLimit: 0 }).map((s) => s.text), ['开头', '结尾']);
+});
+
+test('filterHallucinations 重复计数按 speaker 区分', () => {
+  const sameText = (speaker, i) => ({ start: i, end: i + 1, speaker, text: '一样的话' });
+  // run key 含 speaker:两个 speaker 交替说同一句话不算重复
+  const alternating = [sameText('spk_0', 0), sameText('spk_1', 1), sameText('spk_0', 2), sameText('spk_1', 3)];
+  assert.equal(filterHallucinations(alternating, { repeatLimit: 3 }).length, 4);
+  // 同一 speaker 四连重复(limit 3):第三次触发截断,run 内全部丢弃,后续新内容保留
+  const sameSpeaker = Array.from({ length: 4 }, (_, i) => sameText('spk_0', i));
+  const withTail = sameSpeaker.concat([{ start: 4, end: 5, speaker: 'spk_0', text: '结尾' }]);
+  assert.deepEqual(filterHallucinations(withTail, { repeatLimit: 3 }).map((s) => s.text), ['结尾']);
+});
+
+test('filterHallucinations 短语归一化后精确匹配,纯标点段丢弃并重置计数', () => {
+  const segs = [
+    { start: 0, end: 1, speaker: 'spk_0', text: '请 订阅！' }, // 短语归一化(去空白/标点)后与该段相等 → 丢弃
+    { start: 1, end: 2, speaker: 'spk_0', text: '请订阅一下' }, // 仅包含短语、不相等 → 保留
+    { start: 2, end: 3, speaker: 'spk_0', text: '。。。' }, // 纯标点段 → 丢弃
+    { start: 3, end: 4, speaker: 'spk_0', text: '谢谢观看' },
+    { start: 4, end: 5, speaker: 'spk_0', text: '谢谢观看' },
+  ];
+  // 纯标点段重置了重复计数,所以两条相同文本在 limit 3 下都保留
+  assert.deepEqual(filterHallucinations(segs, { phrases: ['请 订阅！'], repeatLimit: 3 }).map((s) => s.text), ['请订阅一下', '谢谢观看', '谢谢观看']);
 });

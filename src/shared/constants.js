@@ -11,30 +11,37 @@ export const PANEL_ID = 'stt-transcriber';
 export const PROVIDER_LABELS = /** @type {Record<string, string>} */ ({
   whisper: 'Whisper',
   paraformer: 'Paraformer 中文',
+  sensevoice: 'SenseVoice 多语',
   openai: 'OpenAI 兼容接口',
   dashscope: '阿里云百炼',
   volcengine: '火山引擎',
-  xfyun: '讯飞长语音',
+  tencent: '腾讯云 ASR',
+  xfyun: '讯飞录音转写',
 });
 export const PROVIDER_IDS = Object.keys(PROVIDER_LABELS);
-export const CLOUD_PROVIDERS = ['openai', 'dashscope', 'volcengine', 'xfyun'];
+export const CLOUD_PROVIDERS = ['openai', 'dashscope', 'volcengine', 'tencent', 'xfyun'];
 /** Engines that run on this device (vs vendor cloud APIs). One id per engine, not per location. */
 export const LOCAL_PROVIDERS = PROVIDER_IDS.filter((id) => !CLOUD_PROVIDERS.includes(id));
 /** Records written before the local→whisper rename carry provider 'local'; map it for display/gating. */
 export const normalizeProvider = (id) => (id === 'local' ? 'whisper' : id);
+/** Display order of the cloud engines (Home tray and Settings pickers share it; same members as CLOUD_PROVIDERS). */
+export const CLOUD_ORDER = ['dashscope', 'tencent', 'xfyun', 'volcengine', 'openai'];
+/** Display order of the local engines, default first. */
+export const LOCAL_ORDER = ['paraformer', 'sensevoice', 'whisper'];
 
 /** Secret records of the DSH credential seam (`<plugin id>/<scope>` → grant payload fields). */
 export const SECRET_SCOPES = /** @type {Record<string, { label: string, fields: { name: string, label: string, secret: boolean }[] }>} */ ({
   openai: { label: 'OpenAI 兼容接口', fields: [{ name: 'apiKey', label: 'API Key', secret: true }] },
   dashscope: { label: '阿里云 DashScope', fields: [{ name: 'apiKey', label: 'API Key', secret: true }] },
-  volcengine: { label: '火山引擎', fields: [{ name: 'appId', label: 'App ID', secret: false }, { name: 'apiKey', label: 'Access Key', secret: true }] },
-  xfyun: { label: '讯飞', fields: [{ name: 'appId', label: 'App ID', secret: false }, { name: 'secretKey', label: 'Secret Key', secret: true }] },
+  volcengine: { label: '火山引擎', fields: [{ name: 'apiKey', label: 'API Key', secret: true }] },
+  tencent: { label: '腾讯云', fields: [{ name: 'secretId', label: 'Secret ID', secret: false }, { name: 'secretKey', label: 'Secret Key', secret: true }] },
+  xfyun: { label: '讯飞', fields: [{ name: 'appId', label: 'APPID', secret: false }, { name: 'accessKeyId', label: 'Access Key ID', secret: false }, { name: 'accessKeySecret', label: 'Access Key Secret', secret: true }] },
   storage: { label: '对象存储 (S3 兼容)', fields: [{ name: 'accessKeyId', label: 'Access Key ID', secret: false }, { name: 'secretAccessKey', label: 'Secret Access Key', secret: true }, { name: 'sessionToken', label: 'Session Token (可选)', secret: true }] },
 });
 /** Which secret scope a provider reads. */
-export const PROVIDER_SECRET_SCOPE = /** @type {Record<string, string>} */ ({ openai: 'openai', dashscope: 'dashscope', volcengine: 'volcengine', xfyun: 'xfyun' });
+export const PROVIDER_SECRET_SCOPE = /** @type {Record<string, string>} */ ({ openai: 'openai', dashscope: 'dashscope', volcengine: 'volcengine', tencent: 'tencent', xfyun: 'xfyun' });
 
-export const OUTPUT_FORMATS = ['md', 'srt', 'json', 'txt'];
+export const OUTPUT_FORMATS = ['md', 'srt', 'txt', 'json'];
 
 /** Hard cap for JSON request bodies, in bytes; host and worker both enforce it (SEC2). */
 export const MAX_JSON_BODY_BYTES = 1024 * 1024;
@@ -90,6 +97,10 @@ export const PLAYABLE_MIME = /** @type {Record<string, string>} */ ({
   flac: 'audio/flac', ogg: 'audio/ogg', opus: 'audio/ogg', oga: 'audio/ogg', aac: 'audio/aac', webm: 'video/webm',
 });
 
+/** Phrases a segment must not contain any of (whole-segment match, order-insensitive). Kept sorted
+ * in pinyin order at export so the settings textarea shows a stable, scannable list; new entries
+ * can be appended anywhere. Custom user lists keep whatever order the user saved. */
 export const DEFAULT_HALLUCINATION_PHRASES = [
   '请不吝点赞', '订阅并转发', '字幕由Amara.org社区提供', '谢谢观看', '请不吝点赞 订阅并转发', '由 Amara.org 社区提供',
-];
+  '谢谢收看', '感谢观看', '字幕由Amara.org用户提供',
+].sort((a, b) => a.localeCompare(b, 'zh-Hans-CN-u-co-pinyin'));

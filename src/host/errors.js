@@ -2,6 +2,15 @@ import { SttError } from '../shared/errors.js';
 
 export { SttError, isSttError } from '../shared/errors.js';
 
+/** Build the SttError for a non-2xx HTTP response — one place owns the status→code mapping. */
+export function httpFailure(/** @type {number} */ status, /** @type {string} */ message, /** @type {Record<string, unknown> | string} */ details) {
+  const code = status === 401 || status === 403 ? 'provider/auth-failed'
+    : status === 413 ? 'upload/too-large'
+    : status === 429 ? 'provider/rate-limited'
+    : 'provider/request-failed';
+  return new SttError(code, message, { retryable: status >= 500 || status === 429, details });
+}
+
 /** Map any thrown value to a SttError with a known code. @param {unknown} e @param {string} fallbackCode */
 export function toSttError(e, fallbackCode) {
   if (e instanceof SttError) return e;

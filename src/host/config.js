@@ -14,7 +14,8 @@ const ranged = (fallback, /** @type {{ min: number, max: number, step: number }}
 export const Config = Schema.object({
   dataRoot: Schema.string().description('Where models, uploads, transcripts and job state live. Empty = ~/.dsh/data/dsh-voice-to-text.').default(''),
   threads: nat(4, 1, 32).description('ONNX Runtime intra-op threads for local models (0 = auto).'),
-  defaultProvider: provider(['whisper', 'paraformer', 'openai', 'dashscope', 'volcengine', 'xfyun']).default('whisper'),
+  debug: Schema.boolean().description('Keep raw cloud provider responses in task data for diagnosis (bigger transcripts).').default(false),
+  defaultProvider: provider(['whisper', 'paraformer', 'sensevoice', 'openai', 'dashscope', 'volcengine', 'tencent', 'xfyun']).default('paraformer'),
   defaultLanguage: Schema.string().description('Default language hint for Whisper (ISO code such as zh, en, ja). Empty = detect automatically and keep one language for the whole recording.').default(''),
   whisperModel: Schema.union(['tiny', 'base', 'small', 'medium', 'large-v3']).description('Default local Whisper model (int8).').default('small'),
   whisperPinLanguage: Schema.boolean().description('Pin Whisper\'s detected language after the first unit so every unit is transcribed in the same language.').default(true),
@@ -40,11 +41,23 @@ export const Config = Schema.object({
     minSeconds: num(0.3, 0.1, 2, 0.05).description('Speech spans shorter than this are dropped.'),
     mergeGapSeconds: num(0.5, 0, 5, 0.1).description('Gaps shorter than this between same-speaker spans are merged.'),
   }),
+
+  merging: Schema.object({
+    enabled: Schema.boolean().description('Merge same-speaker fragments back into whole sentences after recognition (by ending punctuation and gap).').default(true),
+    gapSeconds: num(0.8, 0, 3, 0.1).description('Gaps shorter than this between same-speaker sentences are merged when the earlier one has no sentence-final punctuation.'),
+    maxSeconds: num(7, 2, 30, 1).description('A merged sentence longer than this is re-split at clause punctuation.'),
+  }),
+
+  vad: Schema.object({
+    minSilenceSeconds: num(0.5, 0.1, 2, 0.05).description('Silence that ends a speech segment (higher = fewer, longer segments).'),
+    minSpeechSeconds: num(0.25, 0.05, 1, 0.05).description('Speech shorter than this is discarded.'),
+    maxSpeechSeconds: num(15, 5, 60, 1).description('Speech longer than this is split into segments.'),
+  }),
+
   chunkMaxSeconds: nat(30, 10, 60).description('Longest audio chunk sent to the ASR model in one call.'),
 
   output: Schema.object({
-    formats: Schema.array(Schema.union(['md', 'srt', 'txt', 'json'])).description('Files written next to transcript.json.').default(['md']),
-    dir: Schema.string().description('Transcript output directory. Empty = ~/.dsh/data/dsh-voice-to-text/transcripts.').default(''),
+    // B1: no `formats`/`dir` keys — exports render on demand; transcript.json is the only artifact.
     timestamps: Schema.union(['segment', 'none']).description('Timestamps in the Markdown export.').default('segment'),
     srtSpeakerPrefix: Schema.string().description('Speaker prefix per SRT cue ("name: ", "[name] " or empty).').default('name: '),
   }),
@@ -73,21 +86,25 @@ export const Config = Schema.object({
       unitFallback: Schema.boolean().description('Fall back to per-unit uploads when the file is too large or timestamps are unavailable.').default(true),
     }),
     dashscope: Schema.object({
-      baseUrl: Schema.string().pattern(/^https:\/\/./).default('https://dashscope.aliyuncs.com/api/v1'),
+      baseUrl: Schema.string().pattern(/^https:\/\/./).default('https://dashscope.aliyuncs.com'), // provider appends /api/v1/... itself
+      workspaceId: Schema.string().description('Bailian workspace subdomain for model listing (console → API Key management). Empty = use the compatible-mode listing.').default(''),
       model: Schema.string().default('paraformer-v2'),
       enableSpeakerDiary: Schema.boolean().description('Use DashScope built-in speaker diarization instead of the local one.').default(false),
       temporaryOss: Schema.boolean().description('Fall back to DashScope\'s built-in temporary OSS when own object storage is not enabled or its upload fails.').default(true),
       vocabularyId: Schema.string().description('DashScope hot-word vocabulary (vocabulary_id). Empty = none.').default(''),
     }),
     volcengine: Schema.object({
-      baseUrl: Schema.string().pattern(/^https:\/\/./).default('https://openspeech.bytedance.com/api/v3'),
-      model: Schema.string().default('bigmodel'),
-      resourceId: Schema.string().description('X-Api-Resource-Id of the big-model ASR service.').default('volc.bigasr.auc.trellis'),
-      ssdVersion: Schema.string().description('ssd_version of the resource (empty = provider default).').default(''),
+      baseUrl: Schema.string().pattern(/^https:\/\/./).default('https://openspeech.bytedance.com'), // provider appends /api/v3/... itself
+      pollSeconds: nat(5, 1, 30).description('Polling interval while the vendor transcribes.'),
+    }),
+    tencent: Schema.object({
+      baseUrl: Schema.string().pattern(/^https:\/\/./).default('https://asr.tencentcloudapi.com'),
+      engineType: Schema.string().description('EngineModelType of the recording-file ASR (e.g. 16k_zh, 16k_zh_en_2.0).').default('16k_zh'),
+      pollSeconds: nat(5, 1, 30).description('Polling interval while the vendor transcribes.'),
     }),
     xfyun: Schema.object({
-      baseUrl: Schema.string().pattern(/^https:\/\/./).default('https://raasr.xfyun.cn'),
-      roleType: Schema.string().description('LFASR role type (empty = no role differentiation).').default(''),
+      baseUrl: Schema.string().pattern(/^https:\/\/./).default('https://office-api-ist-dx.iflyaisol.com'),
+      language: Schema.string().description('Recognition language: autodialect (Chinese + dialects), autominor (37 languages), or a specific dialect code.').default('autodialect'),
       pollSeconds: nat(5, 1, 30).description('Polling interval while the vendor transcribes.'),
     }),
   }),
@@ -124,6 +141,11 @@ export function resolveConfig(raw) {
     : undefined;
   const migrated = { ...raw, ...(providers ? { providers } : {}), ...(modelOrigins ? { modelOrigins } : {}) };
   if (migrated?.defaultProvider === 'local') migrated.defaultProvider = 'whisper'; // legacy provider id
+  // B1 (2026-12-14): exports render on demand — `output.formats`/`output.dir` are dead keys; strip them.
+  if (migrated?.output && typeof migrated.output === 'object') {
+    const { formats, dir, ...restOutput } = migrated.output;
+    migrated.output = restOutput;
+  }
   const dashscope = migrated?.providers?.dashscope;
   if (dashscope && 'phraseId' in dashscope) {
     const { phraseId, ...rest } = dashscope;

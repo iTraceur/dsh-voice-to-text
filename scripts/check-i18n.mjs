@@ -59,7 +59,7 @@ for (const k of kinds) required.push(`settings.models.kind.${k}`);
 for (let i = 0; i < 7; i++) required.push(`date.weekday.${i}`);
 for (const v of ['ready', 'starting', 'stopped', 'stopping', 'error']) required.push(`settings.env.engine.${v}`);
 for (const v of ['auto', 'always', 'never']) required.push(`settings.keepWav.${v}`);
-for (const s of ['general', 'engines', 'diarization', 'output', 'storage', 'advanced']) required.push(`st.${s}`, `st.${s}.desc`);
+for (const s of ['general', 'engines', 'diarization', 'storage', 'advanced']) required.push(`st.${s}`, `st.${s}.desc`);
 for (const k of kinds) required.push(`settings.models.kind.${k}.desc`, `settings.models.kind.${k}.when`, `settings.models.kind.${k}.without`);
 for (const p of ['queued', 'probing', 'decoding', 'downloading', 'uploading', 'diarizing', 'transcribing', 'punctuating', 'merging', 'exporting']) required.push(`phase.${p}`);
 for (const f of ['all', 'active', 'done', 'failed']) required.push(`filter.${f}`);

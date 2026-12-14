@@ -16,8 +16,8 @@ import { JobStore } from './src/host/job-store.js';
 import { ModelStore } from './src/host/model-store.js';
 import { dshSpawnFn, nodeSpawnFn } from './src/host/process.js';
 import { Pipeline } from './src/host/pipeline.js';
-import { createOpenAiProvider, createDashscopeProvider, createVolcengineProvider, createXfyunProvider } from './src/host/providers/cloud.js';
-import { createParaformerProvider, createWhisperProvider } from './src/host/providers/local.js';
+import { createOpenAiProvider, createDashscopeProvider, createTencentProvider, createVolcengineProvider, createXfyunProvider } from './src/host/providers/cloud.js';
+import { createParaformerProvider, createSenseVoiceProvider, createWhisperProvider } from './src/host/providers/local.js';
 import { registerRoutes } from './src/host/routes.js';
 import { SttService } from './src/host/service.js';
 import { registerTools } from './src/host/tools.js';
@@ -54,9 +54,11 @@ export function apply(ctx, rawConfig) {
   const providers = new Map([
     ['whisper', createWhisperProvider({ dataRoot })],
     ['paraformer', createParaformerProvider({ dataRoot })],
+    ['sensevoice', createSenseVoiceProvider({ dataRoot })],
     ['openai', createOpenAiProvider(fetchImpl)],
     ['dashscope', createDashscopeProvider(fetchImpl)],
     ['volcengine', createVolcengineProvider(fetchImpl)],
+    ['tencent', createTencentProvider(fetchImpl)],
     ['xfyun', createXfyunProvider(fetchImpl)],
   ]);
   /** @type {SttService | undefined} */
@@ -92,7 +94,6 @@ export function apply(ctx, rawConfig) {
     await mkdir(jobsDir, { recursive: true });
     await mkdir(join(dataRoot, 'uploads'), { recursive: true });
     await mkdir(join(dataRoot, 'models'), { recursive: true });
-    if (config.output.dir) await mkdir(expandHome(config.output.dir), { recursive: true }).catch((e) => log('output dir', e));
     const { loaded, interrupted } = await store.load();
     if (interrupted) log(`${interrupted} interrupted job(s) marked failed`);
     const removed = await service.cleanupRetention();

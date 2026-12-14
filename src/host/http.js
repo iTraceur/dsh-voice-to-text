@@ -7,17 +7,26 @@ import { basename } from 'node:path';
 import { PLAYABLE_MIME } from '../shared/constants.js';
 import { SttError } from './errors.js';
 
-export { readBody, readJson } from '../shared/http.js';
+export { readBody, readJson, raceTimeout } from '../shared/http.js';
 
-/** @param {import('node:http').ServerResponse} res @param {number} status @param {unknown} body @param {Record<string,string>} [headers] */
-export function sendJson(res, status, body, headers = {}) {
-  const data = Buffer.from(JSON.stringify(body));
+/** Shared response envelope: status, content type/length, `no-store`, then the caller's headers. */
+function send(/** @type {import('node:http').ServerResponse} */ res, /** @type {number} */ status, /** @type {Buffer} */ data, /** @type {string} */ type, /** @type {Record<string, string>} */ headers) {
   res.statusCode = status;
-  res.setHeader('content-type', 'application/json; charset=utf-8');
+  res.setHeader('content-type', type);
   res.setHeader('content-length', String(data.length));
   res.setHeader('cache-control', 'no-store');
   for (const [k, v] of Object.entries(headers)) res.setHeader(k, v);
   res.end(data);
+}
+
+/** @param {import('node:http').ServerResponse} res @param {number} status @param {unknown} body @param {Record<string,string>} [headers] */
+export function sendJson(res, status, body, headers = {}) {
+  send(res, status, Buffer.from(JSON.stringify(body)), 'application/json; charset=utf-8', headers);
+}
+
+/** Send a plain-text body with the same envelope discipline as `sendJson` (used for transcript downloads). */
+export function sendText(res, status, text, headers = {}) {
+  send(res, status, Buffer.from(text, 'utf8'), 'text/plain; charset=utf-8', headers);
 }
 
 /** Error → JSON envelope `{ error: { code, message, retryable, details? } }`. @param {import('node:http').ServerResponse} res @param {unknown} e */
@@ -34,6 +43,9 @@ export function statusFor(code) {
   if (code === 'provider/consent-required') return 403;
   if (code === 'provider/credentials-missing' || code === 'provider/auth-failed') return 401;
   if (code === 'provider/rate-limited') return 429;
+  // Exhausted quota needs user action (recharge, switch to a free-tier engine): a fixable
+  // state conflict, not a transient server error.
+  if (code === 'provider/quota') return 409;
   if (code === 'job/not-found') return 404;
   // The job exists but cannot serve the request in its current state (already running, not
   // finished, its decoded wav was cleaned up): a conflict, not a missing resource.

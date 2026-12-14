@@ -88,3 +88,6 @@ export function clamp(v, lo, hi) { return Math.min(hi, Math.max(lo, v)); }
 export function overlapSeconds(a, b) {
   return Math.max(0, Math.min(a.end, b.end) - Math.max(a.start, b.start));
 }
+
+/** Strip any trailing slashes from a base URL. @param {string} url */
+export function stripTrailingSlash(url) { return url.replace(/\/+$/, ''); }

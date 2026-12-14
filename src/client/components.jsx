@@ -1,9 +1,9 @@
 // Shared primitives for the dsh-voice-to-text panel.
 // Visual language: ink-on-paper editorial workspace — host theme tokens for colour, a serif display face for
 // headings, monospace for timecodes, motion driven by the token curves/timings declared in styles.css.
-import React, { Component, useEffect, useRef, useState } from 'react';
+import React, { Component, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { t } from './i18n.js';
-import { DEFAULT_DIARIZATION, DIARIZATION_RANGES, EMBEDDING_OPTIONS } from '../shared/models.js';
+import { DEFAULT_DIARIZATION, DIARIZATION_RANGES, EMBEDDING_OPTIONS, dedupeByValue, normalizeModelPreset } from '../shared/models.js';
 
 export function cx(...parts) { return parts.filter(Boolean).join(' '); }
 
@@ -159,17 +159,24 @@ export function PathField({ value, onChange, placeholder, fileName, ariaLabel, d
 /** Editable model id with a dropdown of preset / live-listed ids and an optional refresh from the provider. */
 export function ModelField({ value, onChange, options = [], onRefresh, refreshing = false, refreshable = false, note, ariaLabel }) {
   const current = value ?? '';
-  const list = [...new Set([...(current ? [current] : []), ...options])];
+  // options entries are plain model ids or {value,label} presets; dedupe by value (first wins).
+  const presets = options.map(normalizeModelPreset);
+  // Keep the preset/live order; only a `current` id that is NOT in the list gets appended at the
+  // end (so a hand-typed id stays selectable). The current entry inherits its preset label —
+  // dedupe keeps the FIRST entry, so the labelled preset must come before any appended raw id.
+  const list = dedupeByValue(presets, current && !presets.some((m) => m.value === current) ? [{ value: current, label: current }] : []);
   const items = [];
   // the vendor list is fetched from inside the menu, so the field itself stays a plain input with one affordance
   if (refreshable) items.push({ label: refreshing ? t('settings.model.refreshing') : t('settings.model.refresh'), icon: 'refresh', danger: false, onSelect: refreshing ? undefined : onRefresh });
   if (refreshable && list.length) items.push('-');
-  for (const id of list) items.push({ label: id, icon: id === current ? 'check' : undefined, meta: id === current ? t('settings.model.current') : undefined, onSelect: () => onChange(id) });
+  for (const m of list) items.push({ label: m.value, desc: m.label !== m.value ? m.label : undefined, icon: m.value === current ? 'check' : undefined, meta: m.value === current ? t('settings.model.current') : undefined, onSelect: () => onChange(m.value) });
   return (
     <div className={cx('stt-modelfield', refreshing && 'is-refreshing')}>
       <input className="stt-input is-mono" type="text" spellCheck="false" aria-label={ariaLabel} placeholder="model-id" value={current}
         onChange={(e) => onChange(e.target.value.trim() || undefined)} />
-      <Menu align="end" header={note} trigger={<IconButton className="stt-modelfield-btn" icon={refreshing ? 'refresh' : 'chevron-down'} label={t('settings.model.pick')} disabled={!items.length} data-refreshing={refreshing ? 'true' : undefined} />}
+      {/* Menu button sits on the SAME row as the input: the full-width name span placed between
+          them used to wrap the picker onto its own line, detaching it from the model field. */}
+      <Menu align="start" header={note} trigger={<IconButton className="stt-modelfield-btn" icon={refreshing ? 'refresh' : 'chevron-down'} label={t('settings.model.pick')} disabled={!items.length} data-refreshing={refreshing ? 'true' : undefined} />}
         items={items} />
     </div>
   );
@@ -259,16 +266,27 @@ export function NumberInput({ value, onChange, min, max, step, placeholder, clas
   );
 }
 
-/** Keyboard model for role="tablist" bars: arrows move focus (and activate), Home/End jump. */
-export function onTablistKeyDown(e) {
-  if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight' && e.key !== 'Home' && e.key !== 'End') return;
-  const tabs = [...e.currentTarget.querySelectorAll('[role="tab"]')];
-  const i = tabs.indexOf(document.activeElement);
+/** Roving-focus keyboard model for a `role=` group: arrows (vertical adds Up/Down) move focus
+ *  with wrap-around, Home/End (tablists only) jump to the ends, `followFocus` activates the
+ *  entry on focus. Movement only fires when focus already sits on one of the entries; other
+ *  keys and outside focus pass through untouched. */
+export function onRoleArrowNav(e, { role, vertical = false, followFocus = false, homeEnd = false }) {
+  const keys = vertical ? ['ArrowLeft', 'ArrowDown', 'ArrowRight', 'ArrowUp'] : ['ArrowLeft', 'ArrowRight'];
+  if (homeEnd) keys.push('Home', 'End');
+  if (!keys.includes(e.key)) return;
+  const items = [...e.currentTarget.querySelectorAll(`[role="${role}"]`)];
+  const i = items.indexOf(document.activeElement);
   if (i < 0) return;
   e.preventDefault();
-  const next = e.key === 'Home' ? tabs[0] : e.key === 'End' ? tabs[tabs.length - 1] : tabs[(i + (e.key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length];
-  next.focus();
-  next.click(); // ARIA tabs pattern: focus follows selection
+  const delta = e.key === 'ArrowDown' || e.key === 'ArrowRight' ? 1 : e.key === 'ArrowUp' || e.key === 'ArrowLeft' ? -1 : 0;
+  const next = delta ? items[(i + delta + items.length) % items.length] : e.key === 'Home' ? items[0] : items[items.length - 1];
+  next?.focus();
+  if (followFocus) next?.click(); // ARIA tabs pattern: focus follows selection
+}
+
+/** Keyboard model for role="tablist" bars: arrows move focus (and activate), Home/End jump. */
+export function onTablistKeyDown(e) {
+  onRoleArrowNav(e, { role: 'tab', followFocus: true, homeEnd: true });
 }
 
 /** Single- or multi-select chip row. `value` is a scalar (single) or an array (multiple). */
@@ -337,6 +355,20 @@ export function useDismiss(open, onDismiss) {
 export function Menu({ trigger, items, align = 'end', header }) {
   const [open, setOpen] = useState(false);
   const ref = useDismiss(open, () => setOpen(false));
+  const flipRef = useRef(null);
+  // A left-aligned menu next to a right-edge trigger (model pickers) pokes past the scroll
+  // container and stretches it horizontally. Measure once on open; hang off the right edge
+  // of the trigger when the natural position would overflow the viewport.
+  useLayoutEffect(() => {
+    if (!open || !flipRef.current) return;
+    const m = flipRef.current;
+    m.style.left = '0';
+    m.style.right = 'auto';
+    if (m.getBoundingClientRect().right > window.innerWidth - 8) {
+      m.style.left = 'auto';
+      m.style.right = '0';
+    }
+  }, [open]);
   const anchor = React.cloneElement(trigger, { onClick: (e) => { e.stopPropagation(); setOpen((o) => !o); }, 'aria-haspopup': 'menu', 'aria-expanded': open });
   const onMenuKeyDown = (e) => {
     const all = [...e.currentTarget.querySelectorAll('[role="menuitem"]')];
@@ -353,11 +385,11 @@ export function Menu({ trigger, items, align = 'end', header }) {
     <div className="stt-menu-wrap" ref={ref}>
       {anchor}
       {open ? (
-        <div className="stt-menu" role="menu" data-align={align} onKeyDown={onMenuKeyDown}>
+        <div className="stt-menu" role="menu" data-align={align} onKeyDown={onMenuKeyDown} ref={flipRef}>
           {header ? <div className="stt-menu-head">{header}</div> : null}
           {items.map((it, i) => {
             if (it === '-') return <div key={`sep-${i}`} className="stt-menu-sep" />;
-            const inner = <>{it.icon ? <Icon name={it.icon} size={15} /> : null}<span>{it.label}</span>{it.meta ? <small>{it.meta}</small> : null}</>;
+            const inner = <>{it.icon ? <Icon name={it.icon} size={15} /> : null}<span>{it.label}</span>{it.meta ? <small className="stt-menu-item-meta">{it.meta}</small> : null}{it.desc ? <small className="stt-menu-item-desc">{it.desc}</small> : null}</>;
             if (it.href) return <a key={i} role="menuitem" className="stt-menu-item" href={it.href} download={it.download} onClick={() => setOpen(false)}>{inner}</a>;
             return <button key={i} type="button" role="menuitem" className="stt-menu-item" data-danger={it.danger ? 'true' : undefined} onClick={() => { setOpen(false); it.onSelect?.(); }}>{inner}</button>;
           })}

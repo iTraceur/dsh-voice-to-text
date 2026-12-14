@@ -50,6 +50,8 @@ export const api = {
   retry: (id, patch) => call('POST', `jobs/${id}/retry`, patch ?? {}),
   remove: (id) => call('DELETE', `jobs/${id}`),
   renameSpeakers: (id, names) => call('PATCH', `jobs/${id}/speakers`, names),
+  /** Per-segment speaker correction: `changes` = `[{ id, speaker }]` (segment ids are 0-based). */
+  setSegmentSpeakers: (id, changes) => call('PATCH', `jobs/${id}/segments`, { changes }),
   // Runs for minutes on long recordings; cancellation goes through the job's own cancel endpoint,
   // so a fixed client timeout here would only show a bogus "timed out" while the job kept going.
   rediarize: (id, params) => call('POST', `jobs/${id}/rediarize`, params ?? {}, undefined, { timeoutMs: 0 }),
@@ -87,7 +89,7 @@ export const api = {
   removeModel: (kind, id) => call('DELETE', 'models', { kind, id }),
   providers: () => call('GET', 'providers').then((r) => r.providers ?? []),
   /** Lists the vendor's speech models; `credentials` are typed-but-unsaved values the host uses for this call only. */
-  providerModels: (id, credentials) => call('POST', `providers/${id}/models`, credentials ? { credentials } : undefined),
+  providerModels: (id, credentials) => call('POST', `providers/${id}/models`, credentials ? { credentials } : undefined, undefined, { timeoutMs: 10000 }),
   testProvider: (id) => call('POST', `providers/${id}/test`),
   config: () => call('GET', 'config').then((r) => r.config ?? r),
   saveConfig: (patch) => call('PUT', 'config', patch),
