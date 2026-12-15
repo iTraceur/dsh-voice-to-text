@@ -33,8 +33,8 @@ const SECTION_OF_SCOPE = { openai: 'engines', dashscope: 'engines', volcengine: 
 const KEY_LINKS = {
   openai: 'https://platform.openai.com/api-keys',
   dashscope: 'https://bailian.console.aliyun.com/cn-beijing/model/settings/api-key',
-  volcengine: 'https://console.volcengine.com/speech/app',
-  xfyun: 'https://console.xfyun.cn/services/lfasr',
+  volcengine: 'https://console.volcengine.com/speech/new/setting/apikeys',
+  xfyun: 'https://console.xfyun.cn/services/new_lfasr',
   tencent: 'https://console.cloud.tencent.com/cam/capi',
 };
 const STORAGE_PRESETS = [

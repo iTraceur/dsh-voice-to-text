@@ -232,7 +232,7 @@ check(count(engines, 'stt-ledger-row') === 5 && engines.includes('当前选用')
 check(engines.includes('热词默认权重') === false, 'whisper selection hides paraformer-only settings');
 check((engines.match(/<button[^>]*class="stt-tab/g) || []).length === 2 && engines.includes('aria-selected="true" class="stt-tab is-on">本地引擎</button>') && !engines.includes('阿里云百炼'), 'engines page shows group tabs; local keeps the cloud tray hidden');
 const cloudEngines = renderToStaticMarkup(h(Settings, { section: 'engines', onSection: noop, env, config: { ...config, defaultProvider: 'dashscope' }, providers, notify: noop, onSaved: noop }));
-check(cloudEngines.includes('aria-selected="true" class="stt-tab is-on">云端引擎</button>') && !cloudEngines.includes('Whisper 模型') && ['阿里云百炼', '讯飞长语音', '火山引擎', 'OpenAI 兼容接口'].every((n, i, a) => i === 0 || cloudEngines.indexOf(n) > cloudEngines.indexOf(a[i - 1])), 'cloud selection shows only the cloud group in the reviewed order');
+check(cloudEngines.includes('aria-selected="true" class="stt-tab is-on">云端引擎</button>') && !cloudEngines.includes('Whisper 模型') && ['阿里云百炼', '讯飞语音', '火山引擎', 'OpenAI 兼容接口'].every((n, i, a) => i === 0 || cloudEngines.indexOf(n) > cloudEngines.indexOf(a[i - 1])), 'cloud selection shows only the cloud group in the reviewed order');
 check(count(engines, /<section class="stt-model-group">/g) === 1 && /VAD/.test(engines) && engines.includes('何时需要：') && engines.includes('缺失时：'), 'whisper shows only the model files it needs');
 check(engines.includes('stt-st-foot-dirty') === false, 'untouched engines page is not dirty');
 

@@ -45,7 +45,7 @@ const zh = {
   'engine.dashscope.desc': '云端，Paraformer / Fun-ASR / Qwen-ASR',
   'engine.volcengine': '火山引擎',
   'engine.volcengine.desc': '云端，豆包录音文件识别',
-  'engine.xfyun': '讯飞长语音',
+  'engine.xfyun': '讯飞语音',
   'engine.xfyun.desc': '云端，长语音转写',
 
   // ── pipeline phases ───────────────────────────────────────────
@@ -561,7 +561,7 @@ const en = {
   'engine.dashscope.desc': 'Cloud, Paraformer / Fun-ASR / Qwen-ASR',
   'engine.volcengine': 'Volcengine',
   'engine.volcengine.desc': 'Cloud, Doubao recorded-file recognition',
-  'engine.xfyun': 'iFlytek Long Form',
+  'engine.xfyun': 'iFlytek Speech',
   'engine.xfyun.desc': 'Cloud, long-form transcription',
 
   'phase.queued': 'Queued',
