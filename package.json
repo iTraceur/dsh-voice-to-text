@@ -1,13 +1,14 @@
 {
   "name": "dsh-voice-to-text",
   "version": "0.2.1",
-  "description": "DeepSeek Harness 插件「语音转逐字稿」：本地 Whisper / Paraformer（sherpa-onnx 离线）或云端 ASR，把音频/视频转成带说话人分离、带时间戳的逐字稿，含工作台、播放器与 Agent 工具。",
+  "description": "DeepSeek Harness 插件「语音转逐字稿」：本地 Paraformer / SenseVoice / Whisper（sherpa-onnx 离线）或云端 ASR，把音频/视频转成带说话人分离、带时间戳的逐字稿，含工作台、播放器与 Agent 工具。",
   "keywords": [
     "stt",
     "speech-to-text",
     "transcription",
-    "whisper",
     "paraformer",
+    "sensevoice",
+    "whisper",
     "sherpa-onnx",
     "diarization",
     "subtitle",
@@ -83,12 +84,12 @@
   },
   "homepage": "https://github.com/iTraceur/dsh-voice-to-text#readme",
   "dependencies": {
-    "@deepseek-ai/schemastery": "~3.19.0",
+    "@deepseek-ai/schemastery": "~3.20.0",
     "@ffmpeg-installer/ffmpeg": "^1.1.0",
     "sherpa-onnx-node": "1.13.8"
   },
   "peerDependencies": {
-    "@deepseek-ai/cordis": "~4.1.0"
+    "@deepseek-ai/cordis": "^4.1.0"
   },
   "devDependencies": {
     "esbuild": "^0.25.0",

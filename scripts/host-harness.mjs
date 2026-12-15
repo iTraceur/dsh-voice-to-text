@@ -52,7 +52,6 @@ export async function serveHost(o) {
     inject: (/** @type {string[]} */ names, /** @type {any} */ callback) => (names.every((n) => services[n]) ? callback(ctx) : undefined),
     provide: (/** @type {string} */ name, /** @type {any} */ value) => { provided[name] = value; },
     fiber: { entry: null },
-    connection: { requestRejection: () => undefined },
     webServer: { register: (/** @type {any} */ r) => { routes.push(r); return () => {}; } },
     logger: console,
   };

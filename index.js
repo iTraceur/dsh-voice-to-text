@@ -24,7 +24,7 @@ import { registerTools } from './src/host/tools.js';
 
 export const name = PLUGIN_ID;
 // Services read at construction time are required; `tools` and `web` are optional and attached via scoped inject below.
-export const inject = ['webServer', 'connection', 'subprocess', 'credentials', 'configEditor'];
+export const inject = ['webServer', 'subprocess', 'credentials', 'configEditor'];
 export { Config };
 export const reuse = true;
 

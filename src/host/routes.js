@@ -1,6 +1,7 @@
 /**
  * HTTP API under `/api/dsh-voice-to-text` (design §7). One prefix route; dispatch on the remainder of the pathname.
- * Every handler starts with the DSH trust check (`ctx.connection.requestRejection`) like the built-in routes do.
+ * Trust checking is enforced by the host webserver before dispatch: route `auth` defaults to `'required'`
+ * (DSH ≥ 0.3 moved the per-route `connection.requestRejection` check into centralized admission).
  */
 import { createWriteStream } from 'node:fs';
 import { mkdir, rm, stat } from 'node:fs/promises';
@@ -25,16 +26,10 @@ export function registerRoutes(ctx, service) {
     if (job && job.result) job.audioUrl = await service.audioDirectUrl(job.id);
     return job;
   };
-  const guard = (/** @type {import('node:http').IncomingMessage} */ req, /** @type {import('node:http').ServerResponse} */ res) => {
-    const rejection = ctx.connection?.requestRejection?.(req);
-    if (rejection !== undefined) { res.statusCode = rejection; res.end(); return false; }
-    return true;
-  };
 
   ctx.effect(() => ctx.webServer.register({
     kind: 'prefix', path: API_PREFIX,
     handler: async (req, res) => {
-      if (!guard(req, res)) return;
       try { await dispatch(req, res); }
       catch (e) { if (!res.headersSent) sendError(res, e); else res.destroy(); }
     },

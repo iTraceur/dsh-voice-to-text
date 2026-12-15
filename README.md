@@ -2,9 +2,9 @@
 
 **把会议、访谈、播客、通话录音变成带说话人分离、带时间戳的逐字稿。**
 
-本地离线识别（Whisper / Paraformer / SenseVoice，纯 sherpa-onnx，无需 Python）· 云端 ASR（OpenAI 兼容接口、阿里云百炼、火山引擎、腾讯云、讯飞）· 说话人分离 · 播放器逐句跟读 · md / srt / txt / json 导出 · Agent 工具
+本地离线识别（Paraformer / SenseVoice / Whisper，纯 sherpa-onnx，无需 Python）· 云端 ASR（OpenAI 兼容接口、阿里云百炼、火山引擎、腾讯云、讯飞）· 说话人分离 · 播放器逐句跟读 · md / srt / txt / json 导出 · Agent 工具
 
-[![DeepSeek Harness 0.2.x](https://img.shields.io/badge/DeepSeek%20Harness-0.2.x-111?style=flat-square)](https://github.com/deepseek-ai/deepseek-harness) [![npm](https://img.shields.io/badge/npm-dsh--stt-CB3837?style=flat-square)](https://www.npmjs.com/package/dsh-voice-to-text) [![MIT](https://img.shields.io/badge/License-MIT-111?style=flat-square)](LICENSE)
+[![DeepSeek Harness 0.3.x](https://img.shields.io/badge/DeepSeek%20Harness-0.3.x-111?style=flat-square)](https://github.com/deepseek-ai/deepseek-harness) [![npm](https://img.shields.io/badge/npm-dsh--voice--to--text-CB3837?style=flat-square)](https://www.npmjs.com/package/dsh-voice-to-text) [![MIT](https://img.shields.io/badge/License-MIT-111?style=flat-square)](LICENSE)
 
 dsh-voice-to-text 是一个 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 插件。拖入一个音频/视频文件，选一个识别引擎，得到一份可校对、可跳播、可导出的逐字稿；也可以让 Agent 直接用 `transcribe_audio` 处理本地路径或下载链接。所有本地识别都在你的电脑上完成，音频不出机器。
 
@@ -43,7 +43,7 @@ dsh plugin --profile web add dsh-voice-to-text       # 网页版（安装后重�
 ```
 
 - **ffmpeg**：自动处理，无需配置——随包自带全平台预编译二进制（`@ffmpeg-installer/ffmpeg` 覆盖 macOS arm64/x64、Linux x64/arm/arm64、Windows x64/ia32），找不到时退回系统 PATH 里的 `ffmpeg`；两者都不可用时任务报 `env/ffmpeg-missing`，装一个 ffmpeg（macOS `brew install ffmpeg`、Windows `winget install ffmpeg`、Linux 用发行版包管理器）后重启 DSH 即可。
-- **本地模型**（Whisper / Paraformer / 标点 / 分离 / VAD）：首次使用时自动下载，按 ModelScope（国内最快）→ Hugging Face → hf-mirror.com 顺序探测，可在「设置 › 高级 › 模型下载源」调整。
+- **本地模型**（Paraformer / SenseVoice / Whisper / 标点 / 分离 / VAD）：首次使用时自动下载，按 ModelScope（国内最快）→ Hugging Face → hf-mirror.com 顺序探测，可在「设置 › 高级 › 模型下载源」调整。
 - **云端引擎**：在「设置 › 语音模型」填凭据（存入 DSH 凭据库，不写配置、不进日志），提交前面板会要求你确认音频可以上传。
 
 ## 功能导览
