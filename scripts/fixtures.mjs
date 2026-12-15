@@ -28,6 +28,7 @@ export const config = {
 export const providers = [
   { id: 'whisper', label: 'Whisper (本地, sherpa-onnx)', cloud: false, input: 'local', diarizes: false, defaultModel: 'small', credentials: { scope: null, configured: true, fields: [] } },
   { id: 'paraformer', label: 'Paraformer 中文 (本地, sherpa-onnx)', cloud: false, input: 'local', diarizes: false, defaultModel: 'paraformer-zh-2023-09-14', credentials: { scope: null, configured: true, fields: [] } },
+  { id: 'sensevoice', label: 'SenseVoice 多语 (本地, sherpa-onnx)', cloud: false, input: 'local', diarizes: false, defaultModel: 'small', credentials: { scope: null, configured: true, fields: [] } },
   { id: 'openai', label: 'OpenAI 兼容接口', cloud: true, input: 'direct', diarizes: false, defaultModel: 'gpt-4o-transcribe', credentials: { scope: 'openai', configured: false, fields: [{ name: 'apiKey', label: 'API Key', secret: true, configured: false }] } },
   { id: 'dashscope', label: '阿里云 Paraformer', cloud: true, input: 'url', diarizes: true, defaultModel: 'paraformer-v2', credentials: { scope: 'dashscope', configured: true, fields: [{ name: 'apiKey', label: 'API Key', secret: true, configured: true }] } },
   { id: 'volcengine', label: '火山引擎 豆包录音文件识别', cloud: true, input: 'url', diarizes: true, defaultModel: 'bigmodel', credentials: { scope: 'volcengine', configured: false, fields: [{ name: 'appId', label: 'App ID', secret: false, configured: false }, { name: 'apiKey', label: 'Access Key', secret: true, configured: false }] } },
@@ -39,6 +40,7 @@ export const models = [
   { kind: 'whisper', id: 'small', label: 'Whisper small', bytes: 374668597, installed: true, dir: '/m/whisper-small-int8' },
   { kind: 'whisper', id: 'medium', label: 'Whisper medium', bytes: 945255540, installed: false, dir: '/m/whisper-medium-int8', missing: ['medium-encoder.int8.onnx', 'medium-decoder.int8.onnx', 'medium-tokens.txt'] },
   { kind: 'paraformer', id: 'zh-2023-09-14', label: 'Paraformer 中文', bytes: 247509390, installed: true, dir: '/m/paraformer-zh-2023-09-14' },
+  { kind: 'sensevoice', id: 'small', label: 'SenseVoice small · int8', bytes: 239233841, installed: true, dir: '/m/sensevoice-small-int8' },
   { kind: 'punctuation', id: 'ct-transformer-zh-en-2024-04-12', label: 'CT-Transformer 中英标点', bytes: 298579999, installed: true, dir: '/m/punct-ct-transformer-zh-en-int8' },
   { kind: 'diarization', id: 'pyannote-seg-3-0', label: 'pyannote 分段', bytes: 1540506, installed: true, dir: '/m/diar-pyannote-seg-3-0' },
   { kind: 'embedding', id: 'zh', label: 'ERes2Net 中文声纹', bytes: 39593762, installed: true, dir: '/m/emb-eres2net-zh-cn' },

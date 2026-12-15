@@ -201,7 +201,7 @@ for (const dark of [false, true]) {
   }
   await page.evaluate(() => document.querySelectorAll('.stt-st-tab')[1].click());
   await page.waitForTimeout(300);
-  for (const [label, file] of [['说话人分离', 'diarization'], ['输出', 'output'], ['对象存储中转', 'storage'], ['高级', 'advanced']]) {
+  for (const [label, file] of [['说话人分离', 'diarization'], ['对象存储中转', 'storage'], ['高级', 'advanced']]) {
     await page.locator('.stt-st-tab', { hasText: label }).click();
     await shot(page, `settings-${file}-${theme}`);
   }
