@@ -28,6 +28,14 @@ export const normalizeProvider = (id) => (id === 'local' ? 'whisper' : id);
 export const CLOUD_ORDER = ['dashscope', 'tencent', 'xfyun', 'volcengine', 'openai'];
 /** Display order of the local engines, default first. */
 export const LOCAL_ORDER = ['paraformer', 'sensevoice', 'whisper'];
+/** Base URLs assumed when a saved provider config has none. dashscope stores the bare domain
+ *  (providers append /api/v1/... themselves; normalize through dashscopeBase() before use). */
+export const PROVIDER_DEFAULT_BASE_URLS = /** @type {Record<string, string>} */ ({
+  openai: 'https://api.openai.com/v1',
+  dashscope: 'https://dashscope.aliyuncs.com',
+});
+/** Model kinds whose download progress the Home tray shows as ASR downloads. */
+export const ASR_MODEL_KINDS = ['whisper', 'paraformer', 'sensevoice', 'punctuation'];
 
 /** Secret records of the DSH credential seam (`<plugin id>/<scope>` → grant payload fields). */
 export const SECRET_SCOPES = /** @type {Record<string, { label: string, fields: { name: string, label: string, secret: boolean }[] }>} */ ({
@@ -96,6 +104,11 @@ export const PLAYABLE_MIME = /** @type {Record<string, string>} */ ({
   m4a: 'audio/mp4', mp4: 'video/mp4', mov: 'video/quicktime', mp3: 'audio/mpeg', wav: 'audio/wav',
   flac: 'audio/flac', ogg: 'audio/ogg', opus: 'audio/ogg', oga: 'audio/ogg', aac: 'audio/aac', webm: 'video/webm',
 });
+
+/** Audio extensions the upload-based cloud vendors accept. xfyun and tencent use this exact set;
+ *  dashscope adds .wv/.mp2, volcengine keeps its own narrower list. Subset of routes.js
+ *  ACCEPTED_AUDIO (local decode supports more containers than the vendors take for upload). */
+export const UPLOAD_AUDIO_FORMATS = ['.wav', '.mp3', '.m4a', '.aac', '.flac', '.ogg', '.opus', '.mp4', '.mov', '.amr', '.wma'];
 
 /** Phrases a segment must not contain any of (whole-segment match, order-insensitive). Kept sorted
  * in pinyin order at export so the settings textarea shows a stable, scannable list; new entries

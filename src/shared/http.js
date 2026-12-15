@@ -35,3 +35,8 @@ export function raceTimeout(p, ms, makeError) {
   const timeout = new Promise((/** @type {never} */ _, rej) => { timer = setTimeout(() => rej(makeError()), ms); });
   return Promise.race([p, timeout]).finally(() => clearTimeout(timer));
 }
+
+/** Retryable "no response" error for a request that blew its deadline. @param {number} ms @returns {SttError} */
+export function timeoutError(ms) {
+  return new SttError('provider/request-failed', `no response within ${ms / 1000}s`, { retryable: true });
+}

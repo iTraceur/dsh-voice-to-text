@@ -29,3 +29,10 @@ export function toSttError(e, fallbackCode) {
     : causeText ? { cause: causeText } : {};
   return new SttError(code, message, { cause: e, retryable, details });
 }
+
+/** True when `err` is the cancellation error or `signal` has already aborted. Callers rethrow
+ *  cancellation instead of swallowing or remapping it, so run() can land the cancelled state.
+ *  @param {any} err @param {AbortSignal} [signal] */
+export function isCancellation(err, signal) {
+  return err?.code === 'job/cancelled' || Boolean(signal?.aborted);
+}

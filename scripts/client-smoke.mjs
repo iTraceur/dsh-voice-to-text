@@ -193,9 +193,9 @@ check(html.includes('00:05') || html.includes('0:05'), 'segment timestamps rende
 check(html.includes('stt-legend-chip'), 'speaker legend');
 clean(html, 'transcript');
 
-console.log('render: settings (6 sections)');
+console.log('render: settings (5 sections)');
 const count = (html, needle) => (typeof needle === 'string' ? html.split(needle).length - 1 : (html.match(needle) ?? []).length);
-for (const section of ['general', 'engines', 'diarization', 'output', 'storage', 'advanced']) {
+for (const section of ['general', 'engines', 'diarization', 'storage', 'advanced']) {
   const settings = renderToStaticMarkup(h(Settings, { section, onSection: noop, env, config, providers, notify: noop, onSaved: noop }));
   check(settings.includes('stt-st-nav') && settings.includes('stt-st-foot'), `${section}: nav and footer`);
   check(settings.length > 1500, `${section}: markup ${settings.length} chars`);
@@ -204,11 +204,11 @@ for (const section of ['general', 'engines', 'diarization', 'output', 'storage',
 // ids kept from the previous layout resolve to the section that owns the settings now
 for (const [legacy, owner] of [['cloud', '语音模型'], ['engine', '语音模型'], ['models', '本地模型文件']]) {
   const settings = renderToStaticMarkup(h(Settings, { section: legacy, onSection: noop, env, config, providers, notify: noop, onSaved: noop }));
-  check((settings.match(/<button[^>]*class="stt-st-tab/g) || []).length === 6 && settings.includes(owner), `legacy section "${legacy}" opens ${owner}`);
+  check((settings.match(/<button[^>]*class="stt-st-tab/g) || []).length === 5 && settings.includes(owner), `legacy section "${legacy}" opens ${owner}`);
 }
 // navigation groups, unsaved dots and the save bar
 const nav = renderToStaticMarkup(h(Settings, { section: 'general', onSection: noop, env, config, providers: providers.map((p) => (p.id === 'openai' ? { ...p, credentials: { ...p.credentials, configured: true } } : p)), notify: noop, onSaved: noop }));
-check(['基本', '识别', '产物', '云端', '其他'].every((g) => nav.includes(g)), 'navigation shows five groups');
+check(['基本', '识别', '云端', '其他'].every((g) => nav.includes(g)), 'navigation shows four groups');
 check(!/stt-st-tab is-(?:dirty|warn)/.test(nav), 'an untouched page with a local engine shows no attention dots');
 // a selected cloud engine without credentials, or an enabled relay without keys, is flagged in the navigation
 const unconfigured = renderToStaticMarkup(h(Settings, { section: 'general', onSection: noop, env, config: { ...config, defaultProvider: 'openai' }, providers, notify: noop, onSaved: noop }));
@@ -227,7 +227,7 @@ bindDirectoryPicker(null);
 
 // engines: picker tray, whisper ledger, per-engine settings and model file groups
 const engines = renderToStaticMarkup(h(Settings, { section: 'engines', onSection: noop, env, config: { ...config, defaultProvider: 'whisper' }, providers, notify: noop, onSaved: noop }));
-check(count(engines, /<button[^>]*class="stt-picker(?: is-on)?"/g) === 2 && engines.includes('role="radiogroup"'), 'local selection shows only the local engine tray');
+check(count(engines, /class="stt-picker(?: is-on)?"/g) === 2 && engines.includes('role="radiogroup"'), 'local selection shows only the local engine tray');
 check(count(engines, 'stt-ledger-row') === 5 && engines.includes('当前选用') && engines.includes('small'), 'whisper model ledger lists five sizes with the chosen one');
 check(engines.includes('热词默认权重') === false, 'whisper selection hides paraformer-only settings');
 check((engines.match(/<button[^>]*class="stt-tab/g) || []).length === 2 && engines.includes('aria-selected="true" class="stt-tab is-on">本地引擎</button>') && !engines.includes('阿里云百炼'), 'engines page shows group tabs; local keeps the cloud tray hidden');

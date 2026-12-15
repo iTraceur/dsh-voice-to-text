@@ -321,7 +321,7 @@ export function App() {
     if (viewRef.current.selectedId !== id) return;
     const r = await doFetch();
     if (viewRef.current.selectedId !== id) return;
-    setJob(r.job ?? r); setTranscript(r.transcript ?? await api.transcriptJson(id));
+    setJob(r.job ?? r); setTranscript(r.transcript);
   };
   const rename = async (speakerId, name) => {
     const names = { ...(job?.speakerNames ?? {}) };

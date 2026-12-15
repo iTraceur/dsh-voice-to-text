@@ -4,15 +4,15 @@
  */
 import { readFile, rm, stat } from 'node:fs/promises';
 import { basename, extname, join } from 'node:path';
-import { alignSegmentsToTurns, dropEmpty, filterHallucinations, groupSpeakerTurns, mergeAdjacentSentences, renumberSpeakers, smoothTimestamps, splitSentencesAtGaps, withConfidence } from '../shared/align.js';
+import { alignSegmentsToTurns, dropEmpty, filterHallucinations, groupSpeakerTurns, mergeAdjacentSentences, renumberSpeakers, sentencesFromWords, smoothTimestamps, splitSentencesAtGaps, withConfidence } from '../shared/align.js';
 import { REJUDGE_MIN_SECONDS, rejudgeSegmentsByEmbedding } from '../shared/speaker-refine.js';
-import { sentencesFromWords } from '../shared/align.js';
 import { buildTranscript, refreshTranscript } from '../shared/transcript.js';
 import { TERMINAL_STATES } from '../shared/constants.js';
+import { writeAtomic } from '../shared/fs.js';
 import { decodeToWav, probeMedia } from './ffmpeg.js';
-import { SttError, toSttError } from './errors.js';
+import { isCancellation, SttError, toSttError } from './errors.js';
 import { chooseUploaders } from './uploaders.js';
-import { embedSpans, localDiarize, resolveEmbeddingModel, writeAtomic } from './providers/local-common.js';
+import { embedSpans, localDiarize, resolveEmbeddingModel } from './providers/local-common.js';
 
 /** Phase → [from, to] share of the whole job, in percent. */
 export const PHASE_RANGE = {
@@ -47,9 +47,17 @@ export function rediarizeRecovery(/** @type {any} */ err) {
     state: 'done',
     progress: { phase: 'done', percent: 100 },
     error: null,
-    lastDiarizeError: { code: err.code, message: err.message, ...(err.details ? { details: err.details } : {}) },
+    // A cancelled re-split is not a failure: keep the pre-existing banner (if any) instead of
+    // recording the cancellation as a diarize error.
+    ...(err.code === 'job/cancelled' ? {} : { lastDiarizeError: { code: err.code, message: err.message, ...(err.details ? { details: err.details } : {}) } }),
   } : r);
 }
+
+/** Write-chain guard shared by every terminal-sensitive store.update (progress writes, the
+ *  transcribe and re-diarize success writes): once a terminal state — a cancellation or finish
+ *  that raced past the pipeline steps — is in, a late write must never overwrite it. */
+const skipTerminal = (/** @type {(r: any) => any} */ mutate) => (/** @type {any} */ r) =>
+  (TERMINAL_STATES.includes(r.state) ? r : mutate(r));
 
 export class Pipeline {
   /**
@@ -88,13 +96,7 @@ export class Pipeline {
   }
 
   async set(jobId, phase, percent, detail) {
-    const record = await this.store.update(jobId, (r) => {
-      // Checked inside the write chain: a terminal state (cancel finishing between the upload
-      // stream's tail onProgress calls and this update) must not be overwritten by a late
-      // progress write — the upload pipe keeps emitting briefly after abort.
-      if (TERMINAL_STATES.includes(r.state)) return r;
-      return { ...r, state: phase, progress: { phase, percent, ...detail } };
-    });
+    const record = await this.store.update(jobId, skipTerminal((r) => ({ ...r, state: phase, progress: { phase, percent, ...detail } })));
     this.onChange(record);
     return record;
   }
@@ -165,19 +167,15 @@ export class Pipeline {
         // Providers that fetch the audio themselves need a public URL.
         if (provider.input === 'url') {
           await this.enter(jobId, 'uploading', timings);
-          upload = job.input.source === 'url' && job.input.url
-            ? { url: job.input.url, fileName: job.input.name, size: (await stat(input)).size, cleanup: async () => {} }
-            : await this.uploadInput(job, provider, input, wavPath, signal);
+          upload = await this.uploadInput(job, provider, input, wavPath, signal);
           mark();
         }
         signal.throwIfAborted();
 
         await this.enter(jobId, 'transcribing', timings, turns.length > 0 ? { speakers: countSpeakers(turns) } : {});
         output = await provider.transcribe({ ...options, turns, vadSpans, upload });
-        if (this.config.debug && output?.raw != null) {
-          // Debug evidence only: a write failure must not fail the transcription itself.
-          await writeAtomic(this.store.file(jobId, 'provider-response.json'), JSON.stringify(output.raw, null, 2)).catch(() => {});
-        }
+        // Debug evidence only: a write failure must not fail the transcription itself.
+        await this.debugDump(jobId, 'provider-response.json', output.raw).catch(() => {});
         mark();
       } finally {
         await upload?.cleanup?.().catch(() => {});
@@ -215,9 +213,9 @@ export class Pipeline {
 
       const elapsedMs = Date.now() - startedAt;
       delete timings.__current;
-      const record = await this.store.update(jobId, (r) => ({
+      const record = await this.store.update(jobId, skipTerminal((r) => ({
         ...r, state: 'done', progress: { phase: 'done', percent: 100 }, error: null, result: { ...result, elapsedMs }, timings, previous: undefined,
-      }));
+      })));
       await this.cleanupWav(job, true);
       this.onChange(record);
       return record;
@@ -302,17 +300,18 @@ export class Pipeline {
     return rejudgeSegmentsByEmbedding(recut, e.embeddings ?? [], { numSpeakers, maxSpeakers });
   }
 
-  /** Diagnostics land next to the job; gated on config.debug like provider-response.json. */
-  async logDiarizeDebug(jobId, payload) {
-    if (!this.config.debug) return;
-    await writeAtomic(this.store.file(jobId, 'diarize-debug.json'), JSON.stringify(payload, null, 2));
+  /** Debug evidence lands next to the job; gated on config.debug (same gate as service.logModelListDebug). */
+  async debugDump(jobId, name, payload) {
+    if (!this.config.debug || payload == null) return;
+    await writeAtomic(this.store.file(jobId, name), JSON.stringify(payload, null, 2));
   }
 
   /**
    * Sentence-level voiceprint re-judgement, then turn grouping — shared by the transcribe main
    * path and re-diarization: the (re-run's) turns feed the initial labels, then each sentence's
    * own voiceprint gets the final say. Pure refinement: any failure keeps the incoming labels
-   * and lands the cause in diarize-debug.json instead of failing the job.
+   * and lands the cause in diarize-debug.json instead of failing the job. Cancellation is the
+   * one exception: it propagates so run() can land the cancelled state instead of 'done'.
    */
   async rejudgeAndGroup(/** @type {string} */ jobId, /** @type {any[]} */ segments, /** @type {any} */ dParams, /** @type {AbortSignal|undefined} */ signal, /** @type {(() => void) | undefined} */ mark) {
     try {
@@ -320,15 +319,21 @@ export class Pipeline {
       // With corrected labels in place, fuse caption fragments into readable turn blocks.
       const grouped = groupSpeakerTurns(refined);
       // Success leaves evidence too: an empty file here means the step ran but produced nothing.
-      await this.logDiarizeDebug(jobId, { ok: true, at: new Date().toISOString(), blocks: grouped.length, speakers: [...new Set(grouped.map((s) => s.speaker))].length });
+      await this.debugDump(jobId, 'diarize-debug.json', { ok: true, at: new Date().toISOString(), blocks: grouped.length, speakers: [...new Set(grouped.map((s) => s.speaker))].length });
       mark?.();
       return grouped;
     } catch (err) {
       const te = toSttError(err, 'internal');
+      // Cancellation is not a refinement failure: rethrow it so run() lands the cancelled state.
+      // Swallowing it here let a cancelled job march on to 'done' with stale labels (review HIGH-1).
+      if (isCancellation(te, signal)) {
+        await this.debugDump(jobId, 'diarize-debug.json', { ok: false, cancelled: true, at: new Date().toISOString(), code: te.code, message: te.message }).catch(() => {});
+        throw te;
+      }
       this.log(`job ${jobId}: sentence-level speaker re-judgement skipped: ${te.message}`);
       // The host log is not always reachable; land the failure next to the job so a support
       // session can read the real cause instead of guessing.
-      await this.logDiarizeDebug(jobId, { ok: false, at: new Date().toISOString(), code: te.code, message: te.message, stack: String(err.stack ?? '').split('\n').slice(0, 6) }).catch(() => {});
+      await this.debugDump(jobId, 'diarize-debug.json', { ok: false, at: new Date().toISOString(), code: te.code, message: te.message, stack: String(err.stack ?? '').split('\n').slice(0, 6) }).catch(() => {});
       return segments;
     }
   }
@@ -344,11 +349,11 @@ export class Pipeline {
     // together; split there so the voiceprint re-judgement can give the tail its real owner.
     segments = splitSentencesAtGaps(segments, { gapSeconds: 1.0 });
     // VAD cutting shreds sentences on every pause; restore sentence integrity before renumbering.
-    // Cloud caption-style output (A1) arrives in comma fragments with wider gaps between them, so
-    // the merge threshold relaxes there by the provider's `fragmentGapSeconds` capability.
+    // Caption-style output (subtitle fragment chains) arrives in comma fragments with wider gaps
+    // between them, so the merge threshold relaxes to at least the provider's `fragmentGapSeconds`.
     const merging = this.config.merging ?? {};
     if (merging.enabled !== false) {
-      const gapSeconds = path === 'A1' ? Math.max(merging.gapSeconds ?? 0.8, fragmentGapSeconds ?? 1.2) : merging.gapSeconds ?? 0.8;
+      const gapSeconds = Math.max(merging.gapSeconds ?? 0.8, fragmentGapSeconds ?? 0);
       segments = mergeAdjacentSentences(segments, { ...merging, gapSeconds });
     }
     // Speakers → `spk_0..` in order of first appearance; unlabelled segments share one speaker.
@@ -484,7 +489,7 @@ export class Pipeline {
       // Remember the parameters that produced this (user-corrected) speaker split so a later
       // re-transcription reuses them instead of falling back to the job's original request /
       // the global defaults and undoing the fix.
-      const record = await this.store.update(job.id, (r) => ({
+      const record = await this.store.update(job.id, skipTerminal((r) => ({
         ...r, state: 'done', progress: { phase: 'done', percent: 100 },
         lastDiarizeError: null, // the stale banner from a previous failed re-split no longer applies
         diarization: {
@@ -493,7 +498,7 @@ export class Pipeline {
           embedding: params.embedding ?? this.config.diarization.embeddingModel,
         },
         result: { ...r.result, speakers: next.speakers.length },
-      }));
+      })));
       this.onChange(record);
       return { record, transcript: next };
     } catch (/** @type {any} */ e) {
@@ -548,6 +553,8 @@ export class Pipeline {
     const segments = applyReassigns(applySplits(applyMerges(transcript.segments, changes), changes), byId);
     const next = refreshTranscript({ ...transcript, segments });
     await this.persist(job, next);
+    // Identity mutate: the transcript was persisted above; this update exists to bump updatedAt
+    // and fire onChange so open clients re-read the edited transcript. Do not "simplify" it away.
     const record = await this.store.update(job.id, (r) => ({ ...r }));
     this.onChange(record);
     return { record, transcript: next };
@@ -627,25 +634,23 @@ function applySplits(/** @type {any[]} */ segments, /** @type {any[]} */ changes
   return segments.flatMap((/** @type {any} */ s) => {
     const c = changes.find((/** @type {any} */ c) => c.id === s.id && (c.splitAt !== undefined || c.splitChar !== undefined));
     if (!c) return [s];
+    const half = (/** @type {number} */ id, /** @type {number} */ start, /** @type {number} */ end, /** @type {string} */ text) =>
+      ({ id, start, end, text, speaker: s.speaker });
     if (c.splitChar !== undefined) {
       // No word timestamps (subtitle-style cloud engines): split the text at a character index
       // and interpolate the cut time linearly across the segment's own span.
       const chars = [...s.text];
       const cut = c.splitChar;
       const mid = Math.round((s.start + (s.end - s.start) * (cut / chars.length)) * 100) / 100;
-      const mk = (/** @type {number} */ id, /** @type {number} */ start, /** @type {number} */ end, /** @type {string[]} */ part) =>
-        ({ id, start, end, text: part.join(''), speaker: s.speaker });
-      return [mk(s.id, s.start, mid, chars.slice(0, cut)), mk(nextId++, mid, s.end, chars.slice(cut))];
+      return [half(s.id, s.start, mid, chars.slice(0, cut).join('')), half(nextId++, mid, s.end, chars.slice(cut).join(''))];
     }
-    const ws = s.words;
-    const joinText = (/** @type {any[]} */ part) => part.map((/** @type {any} */ w) => w.w).join('');
-    const half = (/** @type {number} */ id, /** @type {number} */ start, /** @type {number} */ end, /** @type {any[]} */ part) =>
-      ({ id, start, end, text: joinText(part), speaker: s.speaker });
     // Word timestamps can be missing (some engines emit bare words); fall back to the segment
     // bounds so halves never end up with undefined start/end (they would render as --:--).
+    const ws = s.words;
+    const joinText = (/** @type {any[]} */ part) => part.map((/** @type {any} */ w) => w.w).join('');
     const cutEnd = ws[c.splitAt - 1].e ?? ws[c.splitAt].s ?? s.end;
     const cutStart = ws[c.splitAt].s ?? ws[c.splitAt - 1].e ?? s.start;
-    return [half(s.id, s.start, cutEnd, ws.slice(0, c.splitAt)), half(nextId++, cutStart, s.end, ws.slice(c.splitAt))];
+    return [half(s.id, s.start, cutEnd, joinText(ws.slice(0, c.splitAt))), half(nextId++, cutStart, s.end, joinText(ws.slice(c.splitAt)))];
   });
 }
 

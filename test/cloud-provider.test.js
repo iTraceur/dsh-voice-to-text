@@ -368,7 +368,7 @@ test('volcengine 完整成功流：提交体（热词/分离参数）、查询�
   assert.match(calls[0].init.headers['X-Api-Request-Id'], /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i);
   const submitted = JSON.parse(calls[0].init.body);
   assert.deepEqual(submitted.user, { uid: 'dsh-voice-to-text' });
-  assert.deepEqual(submitted.audio, { url: 'https://bucket.example.com/in.mp3', format: 'mp3', codec: 'raw', rate: 16000, bits: 16, channel: 1 }); // 分离开启时不带 language
+  assert.deepEqual(submitted.audio, { url: 'https://bucket.example.com/in.mp3', format: 'mp3' }); // 分离开启时不带 language；流参数由服务端探测（2026-12-14 真凭据冒烟实证）
   assert.deepEqual(submitted.request, {
     model_name: 'bigmodel', enable_itn: true, enable_punc: true, show_utterances: true,
     enable_speaker_info: true, ssd_version: '200', // 说话人数 ≤5 用 200 分离模型
@@ -660,10 +660,10 @@ test('tencent Error 信封：欠费归 provider/quota，其余错误归 request-
 });
 
 /* ================================================================================================= */
-/* pipeline.merge：dashscope 的 fragmentGapSeconds 能力字段被 A1 路径消费                              */
+/* pipeline.merge：provider 的 fragmentGapSeconds 能力字段按声明放宽合并阈值                            */
 /* ================================================================================================= */
 
-test('pipeline.merge 在 A1 按 fragmentGapSeconds 放宽合并阈值，A2 仍用默认 0.8s', () => {
+test('pipeline.merge 按 fragmentGapSeconds 放宽合并阈值（声明驱动），无声明用默认 0.8s', () => {
   const pipeline = new Pipeline({
     dataRoot: '/tmp/unused', store: {}, models: {}, engine: {},
     config: { filters: {}, merging: { enabled: true } },
@@ -677,6 +677,6 @@ test('pipeline.merge 在 A1 按 fragmentGapSeconds 放宽合并阈值，A2 仍�
   const a1 = pipeline.merge(mkRaw(), [], 'A1', { fragmentGapSeconds: 1.2 });
   assert.equal(a1.length, 1); // 1.0s ≤ 1.2s → 合并
   assert.equal(a1[0].text, '你好世界');
-  const a2 = pipeline.merge(mkRaw(), [], 'A2', { fragmentGapSeconds: 1.2 });
-  assert.equal(a2.length, 2); // 非 A1 忽略能力字段，1.0s > 0.8s → 不合并
+  const a2 = pipeline.merge(mkRaw(), [], 'A2', {});
+  assert.equal(a2.length, 2); // 未声明能力字段：默认 0.8s，1.0s > 0.8s → 不合并
 });

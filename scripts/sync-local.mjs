@@ -8,7 +8,7 @@
 import { cpSync, existsSync, lstatSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, statSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { homedir, tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, sep } from 'node:path';
 import { spawnSync } from 'node:child_process';
 
 // Exactly the npm publish list: the plugin runtime never needs more than this.
@@ -26,10 +26,22 @@ if (destStat.isSymbolicLink()) {
 if (!destStat.isDirectory()) { console.error(`STOP: ${DEST} is not a directory`); process.exit(1); }
 
 // Stage a trimmed copy, then rsync it over DEST: --delete prunes exactly the stale files of a
-// previous sync and nothing else (staging holds only FILES, and DEST was proven non-symlink).
+// previous sync and nothing else (staging holds only FILES). rsync --delete follows symlinks,
+// so after staging walk every DEST path component and refuse any symlink — a swapped parent
+// (e.g. node_modules turned into a link) must not redirect the sync (review L3).
 const staging = mkdtempSync(join(tmpdir(), 'stt-sync-'));
 try {
   for (const f of FILES) cpSync(f, join(staging, f), { recursive: true });
+  let walk = '';
+  for (const part of DEST.split(sep)) {
+    walk = walk ? join(walk, part) : part;
+    const st = lstatSync(walk, { throwIfNoEntry: false });
+    if (st?.isSymbolicLink()) {
+      console.error(`STOP: ${walk} is a symlink → ${readlinkSync(walk)}.`);
+      console.error('Syncing through a link could delete files outside the plugin tree (link-mode installs load this repository directly). Aborting.');
+      process.exit(1);
+    }
+  }
   const r = spawnSync('rsync', ['-a', '--delete', `${staging}/`, `${DEST}/`], { stdio: 'inherit' });
   if (r.status !== 0) { console.error(`STOP: rsync exited ${r.status}`); process.exit(1); }
 } finally { rmSync(staging, { recursive: true, force: true }); }

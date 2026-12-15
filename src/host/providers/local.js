@@ -23,6 +23,23 @@ async function vad(o) {
   return runVad(o.engine, modelPath(dirs, 'vad', 'silero', 'silero_vad.onnx'), o.wavPath, o.signal, o.config.vad);
 }
 
+/** Shared CTC chunk pipeline for the A2 local engines: backfill VAD spans, cut chunks, run /asr on
+ *  the engine, return the raw segments plus the engine-reported language. `req` carries the
+ *  engine-specific fields (engine name, files, punctModel, hotwords).
+ *  @param {RunOptions} o @param {Record<string, any>} req @returns {Promise<{ segments: any[], language?: string }>} */
+async function runCtcChunks(o, req) {
+  if (!o.vadSpans?.length) o.vadSpans = (await vad(o)).spans;
+  const chunks = buildChunks(o.vadSpans, o.turns, { maxSeconds: o.config.chunkMaxSeconds, mergeGapSeconds: 1 });
+  if (chunks.length === 0) throw new SttError('env/no-audio-stream', 'no speech was detected in the audio');
+  const result = await o.engine.request('/asr', {
+    wavPath: o.wavPath, numThreads: o.config.threads, units: chunks, chunkSeconds: 15, ...req,
+  }, {
+    signal: o.signal,
+    onProgress: o.onProgress,
+  });
+  return { segments: result.segments.map((/** @type {any} */ s) => ({ ...s })), language: result.language };
+}
+
 /** @param {{ dataRoot: string }} deps */
 export function createWhisperProvider(deps) {
   return {
@@ -60,19 +77,12 @@ export function createParaformerProvider(deps) {
       const dir = modelPath(dirs, 'paraformer', 'zh-2023-09-14');
       const punctModel = modelPath(dirs, 'punctuation', 'ct-transformer-zh-en-2024-04-12', await firstExisting(modelPath(dirs, 'punctuation', 'ct-transformer-zh-en-2024-04-12'), ['model.int8.onnx', 'model.onnx']));
       const hotwordsFile = await writeHotwords(deps.dataRoot, { ...(o.config.paraformer.hotwords ?? {}), ...(o.job.request.hotwords ?? {}) }, o.config.paraformer.hotwordsScore);
-      if (!o.vadSpans?.length) o.vadSpans = (await vad(o)).spans;
-      const chunks = buildChunks(o.vadSpans, o.turns, { maxSeconds: o.config.chunkMaxSeconds, mergeGapSeconds: 1 });
-      if (chunks.length === 0) throw new SttError('env/no-audio-stream', 'no speech was detected in the audio');
-      const result = await o.engine.request('/asr', {
+      const { segments } = await runCtcChunks(o, {
         engine: 'paraformer',
         files: { model: `${dir}/model.int8.onnx`, tokens: `${dir}/tokens.txt` },
-        wavPath: o.wavPath, numThreads: o.config.threads, units: chunks, punctModel, chunkSeconds: 15,
+        punctModel,
         ...(hotwordsFile ? { hotwords: { file: hotwordsFile, modelingUnit: 'cjkchar', bpeVocab: `${dir}/tokens.txt` } } : {}),
-      }, {
-        signal: o.signal,
-        onProgress: o.onProgress,
       });
-      const segments = result.segments.map((/** @type {any} */ s) => ({ ...s }));
       return { segments, provider: 'paraformer', model: 'paraformer-zh-2023-09-14', language: 'zh', path: 'A2' };
     },
   };
@@ -86,21 +96,13 @@ export function createSenseVoiceProvider(deps) {
     async transcribe(o) {
       const dirs = await ensureModels(o.models, [catalogEntry('sensevoice', 'small')], { onPhase: o.onPhase, signal: o.signal });
       const dir = modelPath(dirs, 'sensevoice', 'small');
-      if (!o.vadSpans?.length) o.vadSpans = (await vad(o)).spans;
-      const chunks = buildChunks(o.vadSpans, o.turns, { maxSeconds: o.config.chunkMaxSeconds, mergeGapSeconds: 1 });
-      if (chunks.length === 0) throw new SttError('env/no-audio-stream', 'no speech was detected in the audio');
-      const result = await o.engine.request('/asr', {
+      // SenseVoice prints its own punctuation and number normalisation (ITN), so no punctuator
+      // model is needed; the worker strips the <|…|> rich tags it wraps output in.
+      const { segments, language } = await runCtcChunks(o, {
         engine: 'sensevoice',
-        // SenseVoice prints its own punctuation and number normalisation (ITN), so no punctuator
-        // model is needed; the worker strips the <|…|> rich tags it wraps output in.
         files: { model: `${dir}/model.int8.onnx`, tokens: `${dir}/tokens.txt` },
-        wavPath: o.wavPath, numThreads: o.config.threads, units: chunks, chunkSeconds: 15,
-      }, {
-        signal: o.signal,
-        onProgress: o.onProgress,
       });
-      const segments = result.segments.map((/** @type {any} */ s) => ({ ...s }));
-      return { segments, provider: 'sensevoice', model: 'sensevoice-small', language: result.language || 'auto', path: 'A2' };
+      return { segments, provider: 'sensevoice', model: 'sensevoice-small', language: language || 'auto', path: 'A2' };
     },
   };
 }

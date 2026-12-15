@@ -2,13 +2,14 @@
  * Shared pieces of the local providers: model installation with progress, VAD, diarisation and
  * hotword file writing.
  */
-import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { mkdir, readdir, rm, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { mergeAdjacentTurns, normalizeTurns, renumberSpeakers, smoothTurns } from '../../shared/align.js';
+import { writeAtomic } from '../../shared/fs.js';
 import { limitSpeakers, refineSpeakers } from '../../shared/speaker-refine.js';
 import { DEFAULT_DIARIZATION, catalogEntry, modelsForJob } from '../../shared/models.js';
-import { SttError } from '../errors.js';
+import { isCancellation, SttError } from '../errors.js';
 
 /**
  * Install every model a job needs, reporting download progress through `onPhase('downloading')`.
@@ -69,18 +70,6 @@ export function modelPath(dirs, kind, id, ...files) {
   const dir = dirs[`${kind}/${id}`];
   if (!dir) throw new SttError('model/missing', `model ${kind}/${id} was not installed`);
   return join(dir, ...files);
-}
-
-/** Write via a temp file + rename so a crash never leaves a truncated file on disk. @param {string} file @param {string} data */
-export async function writeAtomic(file, data) {
-  const tmp = `${file}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
-  try {
-    await writeFile(tmp, data);
-    await rename(tmp, file);
-  } catch (/** @type {any} */ e) {
-    await rm(tmp, { force: true }).catch(() => {});
-    throw e;
-  }
 }
 
 /** Hotword files are content-addressed and outlive their job (concurrent workers share them); prune by mtime so distinct sets don't accumulate forever. */
@@ -214,6 +203,9 @@ export async function runDiarization(deps, wavPath, params) {
     const refined = refineSpeakers(turns, e.embeddings ?? [], { numSpeakers: params.numSpeakers });
     turns = turns.map((t, i) => ({ ...t, speaker: refined.speakers[i], ...(refined.speakerConfidence[i] !== undefined ? { speakerConfidence: refined.speakerConfidence[i] } : {}) }));
   } catch (err) {
+    // Cancellation must propagate: the caller lands the terminal state, and swallowing the
+    // abort here would let a cancelled job march on as if nothing happened (review HIGH-1).
+    if (isCancellation(err, deps.signal)) throw err;
     console.error(`[dsh-voice-to-text] speaker refine skipped: ${/** @type {Error} */ (err)?.message ?? err}`);
   }
   return { turns, embedding: kind, elapsedMs: r.elapsedMs };

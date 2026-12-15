@@ -141,6 +141,17 @@ test('rediarizeRecovery 仅把 diarizing 状态恢复为 done 并记录失败', 
   assert.equal(rediarizeRecovery(err)(done), done);
 });
 
+test('rediarizeRecovery 不把取消记录成 lastDiarizeError（取消不是失败，保留原有横幅）', () => {
+  const r = { state: 'diarizing', cancelRequested: true, lastDiarizeError: { code: 'old', message: '旧横幅' } };
+  const out = rediarizeRecovery({ code: 'job/cancelled', message: 'cancelled by user' })(r);
+  assert.equal(out.state, 'done');
+  assert.equal(out.cancelRequested, false);
+  assert.deepEqual(out.lastDiarizeError, { code: 'old', message: '旧横幅' });
+  // 无旧横幅时也不产生该键
+  const bare = rediarizeRecovery({ code: 'job/cancelled', message: 'x' })({ state: 'diarizing' });
+  assert.equal('lastDiarizeError' in bare, false);
+});
+
 test('speakerForSpan 取重叠最大的轮次，零重叠回退时间最近轮次', () => {
   const turns = [
     { start: 0, end: 10, speaker: 'spk_0', speakerConfidence: 0.8 },
@@ -244,8 +255,8 @@ test('merge A1 路径按 provider 的 fragmentGapSeconds 放宽合并间隙', ()
   assert.equal(cloud.length, 1);
   assert.equal(cloud[0].text, '你好世界');
   assert.equal(cloud[0].end, 3);
-  // 未声明该能力的 A1 引擎（volcengine/xfyun/tencent）回落到 1.2 默认
-  assert.equal(p.merge(raw, [], 'A1', {}).length, 1);
+  // 未声明该能力字段时（任何路径）一律回落默认 0.8——放宽由声明驱动
+  assert.equal(p.merge(raw, [], 'A1', {}).length, 2);
   // 声明更宽的间隙按声明放宽（取 max），但超过声明值的间隙仍不合并
   const wide = [...raw, { start: 5.6, end: 6, text: '世界之外', speaker: 'spk_0' }];
   assert.equal(p.merge(wide, [], 'A1', { fragmentGapSeconds: 2.5 }).length, 2);
@@ -413,6 +424,26 @@ test('rejudge 全链路：解析嵌入模型、调用 /embed 并按声纹重判�
     assert.equal(out[0].speaker, 'spk_0');
     assert.equal(out[0].speakerConfidence, 1);
     assert.equal(out[2].speaker, 'spk_1');
+  } finally {
+    await rm(fx.root, { recursive: true, force: true });
+  }
+});
+
+test('rejudgeAndGroup 重抛取消而不是吞掉（吞掉会让取消的任务带旧标签落 done）', async () => {
+  const fx = await rejudgeFixture();
+  try {
+    const segments = [{ id: 1, start: 0, end: 1, text: '甲', speaker: 'spk_0' }];
+    fx.pipeline.rejudgeSegmentSpeakers = async () => { throw new SttError('job/cancelled', 'cancelled by user'); };
+    const ac = new AbortController();
+    await assert.rejects(
+      fx.pipeline.rejudgeAndGroup('j1', segments, { language: 'zh', embedding: 'auto' }, ac.signal),
+      (/** @type {any} */ e) => e.code === 'job/cancelled',
+    );
+    // signal 已 abort 时错误码非取消也放行，交给 run() 统一判定终态
+    const ac2 = new AbortController();
+    ac2.abort();
+    fx.pipeline.rejudgeSegmentSpeakers = async () => { throw new Error('socket hang up'); };
+    await assert.rejects(fx.pipeline.rejudgeAndGroup('j1', segments, {}, ac2.signal));
   } finally {
     await rm(fx.root, { recursive: true, force: true });
   }
@@ -687,6 +718,42 @@ test('set 的终态守卫：终态落盘后的迟到进度写被丢弃，进行�
   const out2 = await pipeline.set('j1', 'uploading', 50, {});
   assert.equal(out2.state, 'uploading');
   assert.equal(out2.progress.percent, 50);
+});
+
+test('run rejudge 阶段取消：取消被重抛并落 cancelled，绝不带旧标签落 done（review HIGH-1）', async () => {
+  // vendor 声明的 diarization 让 run() 走进 rejudgeAndGroup；rejudgeSegmentSpeakers 被替换成
+  // 一个只有 abort 才会拒绝的挂起 Promise——模拟声纹重判中途取消。
+  const transcribeCalls = [];
+  const fx = await runFixture({
+    configOverrides: { diarization: { enabled: true, threshold: 0.5, maxSpeakers: 4, embeddingModel: 'auto', shortTurnSeconds: 2 } },
+    provider: {
+      id: 'dashscope', label: '测试云', path: 'A1', input: 'file', diarizes: true, cloud: true,
+      transcribe: async (/** @type {any} */ o) => {
+        transcribeCalls.push(o);
+        return { provider: 'dashscope', model: 'paraformer-v2', language: 'zh', path: 'A1', segments: OK_SEGMENTS, diarization: { method: 'vendor' } };
+      },
+    },
+  });
+  try {
+    let started;
+    const rejudgeStarted = new Promise((/** @type {() => void} */ r) => { started = r; });
+    fx.pipeline.rejudgeSegmentSpeakers = (jobId, segs, opts) => {
+      started();
+      return new Promise((/** @type {any} */ _, /** @type {any} */ rej) => {
+        opts.signal?.addEventListener('abort', () => rej(new SttError('job/cancelled', 'cancelled by user')));
+      });
+    };
+    const ac = new AbortController();
+    const p = fx.pipeline.run('j1', ac.signal);
+    await rejudgeStarted;
+    ac.abort(new Error('cancelled by user'));
+    const record = await p;
+    assert.equal(record.state, 'cancelled'); // 修复前：rejudgeAndGroup 吞取消 → 误报 'done'
+    assert.equal(fx.changes.at(-1).state, 'cancelled');
+    assert.equal(transcribeCalls.length, 1); // 取消发生在转写完成之后，恰好落在 rejudge 窗口
+  } finally {
+    await rm(fx.root, { recursive: true, force: true });
+  }
 });
 
 test('run 上传中取消：abort 打断 S3 上传并落终态，迟到进度写不回滚状态', async () => {

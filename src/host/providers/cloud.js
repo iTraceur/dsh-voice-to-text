@@ -4,12 +4,14 @@
  *
  * Provider shape:
  *   { id, label, path, input: 'url' | 'direct', diarizes: boolean, accepts: string[],
+ *     fragmentGapSeconds?: number,  // caption-style A1 output: pipeline merge gap relaxes to at least this
  *     transcribe(o: RunOptions) → { segments, provider, model, language, path, raw? } }
  */
-import { createHmac, createHash, randomUUID } from 'node:crypto';
+import { createHmac, createHash, randomUUID, randomBytes } from 'node:crypto';
 import { readFile, stat } from 'node:fs/promises';
 import { extname } from 'node:path';
 import { buildUnits } from '../../shared/align.js';
+import { UPLOAD_AUDIO_FORMATS } from '../../shared/constants.js';
 import { pad2, stripTrailingSlash } from '../../shared/format.js';
 import { catalogEntry } from '../../shared/models.js';
 import { readWavSlice } from '../../shared/wav.js';
@@ -17,10 +19,6 @@ import { SttError, httpFailure } from '../errors.js';
 import { ensureModels, modelPath, runVad } from './local-common.js';
 
 const OPENAI_MAX_BYTES = 25 * 1024 * 1024;
-
-/** Audio extensions accepted by the upload-based vendors (xfyun and tencent share this exact set;
- *  dashscope adds `.wv`/`.mp2` on top). */
-const UPLOAD_AUDIO_FORMATS = ['.wav', '.mp3', '.m4a', '.aac', '.flac', '.ogg', '.opus', '.mp4', '.mov', '.amr', '.wma'];
 
 const sleep = (/** @type {number} */ ms, /** @type {AbortSignal} */ signal) => new Promise((resolve, reject) => {
   const t = setTimeout(resolve, ms);
@@ -36,6 +34,15 @@ export function assertHttpsBaseUrl(url, provider) {
 async function httpError(res, what) {
   const text = (await res.text().catch(() => '')).slice(0, 400);
   return httpFailure(res.status, `${what}: HTTP ${res.status} ${text}`, { status: res.status });
+}
+
+/** Vendor payloads are untrusted and unbounded; each error message already interpolates the
+ *  operative fields, so keep only a bounded preview for the details box (review M2).
+ *  @param {unknown} payload @returns {undefined | { preview: string }} */
+export function vendorDetails(payload) {
+  if (payload == null) return undefined;
+  const text = JSON.stringify(payload) ?? String(payload);
+  return { preview: text.length > 600 ? `${text.slice(0, 600)}…` : text };
 }
 
 /** Parse a vendor JSON body (a fetch Response or a raw string field), mapping HTML/garbage error pages to a retryable provider error. */
@@ -233,7 +240,7 @@ export function createDashscopeProvider(fetchImpl = fetch) {
         body: JSON.stringify({ model, input: { file_urls: [o.upload.url] }, parameters: params }),
       });
       const body = await res.json().catch(() => ({}));
-      if (!res.ok || !body?.output?.task_id) throw new SttError('provider/request-failed', `DashScope submit failed (${res.status}): ${body?.message ?? ''}`, { details: body });
+      if (!res.ok || !body?.output?.task_id) throw new SttError('provider/request-failed', `DashScope submit failed (${res.status}): ${body?.message ?? ''}`, { details: vendorDetails(body) });
       const taskId = body.output.task_id;
       const { deadline, minutes } = pollDeadline(o);
       const transcriptionUrl = await pollUntil(o, { what: 'DashScope', pollSeconds: 5, deadline, minutes }, async () => {
@@ -241,7 +248,7 @@ export function createDashscopeProvider(fetchImpl = fetch) {
         const task = await poll.json().catch(() => ({}));
         const status = task?.output?.task_status;
         if (status === 'SUCCEEDED') return { value: task.output.results?.[0]?.transcription_url };
-        if (status === 'FAILED' || status === 'CANCELED' || status === 'UNKNOWN') return { error: new SttError('provider/request-failed', `DashScope task ${status}: ${task?.output?.message ?? ''}`, { details: task }) };
+        if (status === 'FAILED' || status === 'CANCELED' || status === 'UNKNOWN') return { error: new SttError('provider/request-failed', `DashScope task ${status}: ${task?.output?.message ?? ''}`, { details: vendorDetails(task) }) };
         if (!poll.ok) return { error: await httpError(poll, 'DashScope poll') };
         return undefined;
       });
@@ -277,7 +284,7 @@ const VOLC_FORMATS = ['wav', 'mp3', 'ogg', 'spx', 'amr', 'aac', 'm4a'];
 /** @param {typeof fetch} [fetchImpl] */
 export function createVolcengineProvider(fetchImpl = fetch) {
   return {
-    id: 'volcengine', label: '火山引擎', path: 'A1', input: 'url', diarizes: true, cloud: true, accepts: VOLC_FORMATS.map((f) => `.${f}`),
+    id: 'volcengine', label: '火山引擎', path: 'A1', input: 'url', diarizes: true, cloud: true, fragmentGapSeconds: 1.2, accepts: VOLC_FORMATS.map((f) => `.${f}`),
     async transcribe(o) {
       const cfg = o.config.providers.volcengine;
       const apiKey = await requireCredential(o, 'volcengine/apiKey', '火山引擎');
@@ -301,11 +308,14 @@ export function createVolcengineProvider(fetchImpl = fetch) {
       const volcLang = diarized ? undefined : { zh: 'zh-CN', en: 'en-US', ja: 'ja-JP', ko: 'ko-KR', yue: 'yue-CN', id: 'id-ID', es: 'es-MX', pt: 'pt-BR', de: 'de-DE', fr: 'fr-FR', fil: 'fil-PH', ms: 'ms-MY', th: 'th-TH', ar: 'ar-SA', it: 'it-IT', bn: 'bn-BD', el: 'el-GR', nl: 'nl-NL', ru: 'ru-RU', tr: 'tr-TR', vi: 'vi-VN', pl: 'pl-PL', ro: 'ro-RO', ne: 'ne-NP', uk: 'uk-UA' }[o.job.request.language];
       const submit = await fetchImpl(`${baseUrl}/api/v3/auc/bigmodel/submit`, {
         method: 'POST', headers: { ...headers, 'X-Api-Sequence': '-1' }, signal: o.signal,
-        body: JSON.stringify({ user: { uid: 'dsh-voice-to-text' }, audio: { url: o.upload.url, format: ext, codec: 'raw', rate: 16000, bits: 16, channel: 1, ...(volcLang ? { language: volcLang } : {}) }, request }),
+        // Only the container format is declared; the vendor probes stream params itself. A real-credential
+        // smoke (2026-12-14) showed a 44.1kHz mp3 transcribes correctly without codec/rate/bits/channel —
+        // the previous raw/16000/16/1 constants described no file this pipeline ever uploads.
+        body: JSON.stringify({ user: { uid: 'dsh-voice-to-text' }, audio: { url: o.upload.url, format: ext, ...(volcLang ? { language: volcLang } : {}) }, request }),
       });
       const submitted = await submit.json().catch(() => ({}));
       const submitStatus = submit.headers.get('x-api-status-code');
-      if (!(submit.ok || submitStatus === '20000000')) throw new SttError('provider/request-failed', `Volcengine submit failed (${submit.status} ${submitStatus ?? ''}): ${submitted.message ?? submit.headers.get('x-api-message') ?? ''}`, { details: submitted });
+      if (!(submit.ok || submitStatus === '20000000')) throw new SttError('provider/request-failed', `Volcengine submit failed (${submit.status} ${submitStatus ?? ''}): ${submitted.message ?? submit.headers.get('x-api-message') ?? ''}`, { details: vendorDetails(submitted) });
       const { deadline, minutes } = pollDeadline(o);
       return pollUntil(o, { what: 'Volcengine', pollSeconds: cfg.pollSeconds ?? 5, deadline, minutes }, async () => {
         const query = await fetchImpl(`${baseUrl}/api/v3/auc/bigmodel/query`, { method: 'POST', headers, body: '{}', signal: o.signal });
@@ -320,7 +330,7 @@ export function createVolcengineProvider(fetchImpl = fetch) {
         }
         // A response with no status header failed at the HTTP layer: surface the real cause.
         if (status == null) return { error: await httpError(query, 'Volcengine query') };
-        if (status !== '20000002' && status !== '20000001') return { error: new SttError('provider/request-failed', `Volcengine query failed (${status}): ${query.headers.get('x-api-message') ?? data.message ?? ''}`, { details: data }) };
+        if (status !== '20000002' && status !== '20000001') return { error: new SttError('provider/request-failed', `Volcengine query failed (${status}): ${query.headers.get('x-api-message') ?? data.message ?? ''}`, { details: vendorDetails(data) }) };
         return undefined;
       });
     },
@@ -345,12 +355,14 @@ function xfyunSignature(/** @type {Record<string, string>} */ params, /** @type 
   return createHmac('sha1', secret).update(base, 'utf8').digest('base64');
 }
 
-const xfyunRandom = () => Array.from({ length: 16 }, () => 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789'[Math.floor(Math.random() * 62)]).join('');
+// Signature nonce — CSPRNG bytes folded into the documented 62-char alphabet (review L1).
+const XF_RANDOM_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
+const xfyunRandom = () => Array.from(randomBytes(16), (b) => XF_RANDOM_ALPHABET[b % 62]).join('');
 
 /** @param {typeof fetch} [fetchImpl] */
 export function createXfyunProvider(fetchImpl = fetch) {
   return {
-    id: 'xfyun', label: '讯飞录音转写', path: 'A1', input: 'url', diarizes: true, cloud: true, accepts: UPLOAD_AUDIO_FORMATS,
+    id: 'xfyun', label: '讯飞录音转写', path: 'A1', input: 'url', diarizes: true, cloud: true, fragmentGapSeconds: 1.2, accepts: UPLOAD_AUDIO_FORMATS,
     async transcribe(o) {
       const cfg = o.config.providers.xfyun;
       const appId = await requireCredential(o, 'xfyun/appId', '讯飞');
@@ -380,19 +392,19 @@ export function createXfyunProvider(fetchImpl = fetch) {
         });
         if (!res.ok) throw await httpError(res, 'Xfyun');
         const data = await res.json().catch(() => ({}));
-        if (String(data.code) !== '000000') throw new SttError(/签名|signature|密钥|auth/i.test(String(data.descInfo)) ? 'provider/auth-failed' : 'provider/request-failed', `Xfyun${path === '/v2/upload' ? ' upload' : ''} failed (${data.code}): ${data.descInfo ?? ''}`, { details: data });
+        if (String(data.code) !== '000000') throw new SttError(/签名|signature|密钥|auth/i.test(String(data.descInfo)) ? 'provider/auth-failed' : 'provider/request-failed', `Xfyun${path === '/v2/upload' ? ' upload' : ''} failed (${data.code}): ${data.descInfo ?? ''}`, { details: vendorDetails(data) });
         return data;
       };
       await o.onPhase('transcribing', { detail: 'uploading to ASR' });
       const uploaded = await call('/v2/upload', uploadParams, undefined, 'application/octet-stream');
       const orderId = uploaded.content?.orderId;
-      if (!orderId) throw new SttError('provider/request-failed', 'Xfyun upload returned no orderId', { details: uploaded });
+      if (!orderId) throw new SttError('provider/request-failed', 'Xfyun upload returned no orderId', { details: vendorDetails(uploaded) });
       const { deadline, minutes } = pollDeadline(o);
       return pollUntil(o, { what: '讯飞', pollSeconds: cfg.pollSeconds ?? 15, deadline, minutes }, async () => {
         const data = await call('/v2/getResult', { accessKeyId, dateTime: xfyunDateTime(), signatureRandom: rand, orderId, resultType: 'transfer' }, '{}', 'application/json');
         const order = data.content?.orderInfo;
         const st = Number(order?.status); // docs type status as an integer; tolerate string quoting rather than poll to the deadline
-        if (st === -1) return { error: new SttError('provider/request-failed', `讯飞任务失败 (failType ${order?.failType}): ${data.descInfo ?? ''}`, { details: order }) };
+        if (st === -1) return { error: new SttError('provider/request-failed', `讯飞任务失败 (failType ${order?.failType}): ${data.descInfo ?? ''}`, { details: vendorDetails(order) }) };
         if (st !== 4) return undefined;
         let lattice = [];
         try { lattice = JSON.parse(String(data.content?.orderResult ?? ''))?.lattice ?? []; } catch { /* malformed orderResult → surface it below */ }
@@ -411,7 +423,7 @@ export function createXfyunProvider(fetchImpl = fetch) {
           // A finished task with no text means our lattice parsing missed the vendor's shape —
           // fail loudly with a preview instead of silently returning an empty transcript.
           const preview = String(data.content?.orderResult ?? '').slice(0, 300);
-          return { error: new SttError('provider/request-failed', `讯飞任务完成但没有可解析的文字 (orderResult 预览: ${preview || '空'})`, { details: data.content?.orderInfo ?? order }) };
+          return { error: new SttError('provider/request-failed', `讯飞任务完成但没有可解析的文字 (orderResult 预览: ${preview || '空'})`, { details: vendorDetails(data.content?.orderInfo ?? order) }) };
         }
         return { value: { segments, provider: 'xfyun', model: 'lfasr-llm', language: 'auto', ...diarizationMeta(segments, 'xfyun'), raw: o.config.debug ? data : undefined } };
       });
@@ -450,7 +462,7 @@ export function tc3Sign({ secretId, secretKey, timestamp, payload, action, servi
 /** @param {typeof fetch} [fetchImpl] */
 export function createTencentProvider(fetchImpl = fetch) {
   return {
-    id: 'tencent', label: '腾讯云 ASR', path: 'A1', input: 'url', diarizes: true, cloud: true, accepts: UPLOAD_AUDIO_FORMATS,
+    id: 'tencent', label: '腾讯云 ASR', path: 'A1', input: 'url', diarizes: true, cloud: true, fragmentGapSeconds: 1.2, accepts: UPLOAD_AUDIO_FORMATS,
     async transcribe(o) {
       const cfg = o.config.providers.tencent;
       const secretId = await requireCredential(o, 'tencent/secretId', '腾讯云');
@@ -476,9 +488,9 @@ export function createTencentProvider(fetchImpl = fetch) {
         const data = await res.json().catch(() => ({}));
         if (data?.Response?.Error) {
           if (data.Response.Error.Code === 'FailedOperation.UserHasNoAmount') {
-            throw new SttError('provider/quota', '腾讯云资源包已用尽：可改用有免费额度的通用引擎（如 16k_zh）。', { details: data.Response });
+            throw new SttError('provider/quota', '腾讯云资源包已用尽：可改用有免费额度的通用引擎（如 16k_zh）。', { details: vendorDetails(data.Response) });
           }
-          throw new SttError('provider/request-failed', `Tencent ${action} failed: ${data.Response.Error.Code} ${data.Response.Error.Message}`, { details: data.Response });
+          throw new SttError('provider/request-failed', `Tencent ${action} failed: ${data.Response.Error.Code} ${data.Response.Error.Message}`, { details: vendorDetails(data.Response) });
         }
         if (!res.ok) throw await httpError(res, `Tencent ${action}`);
         return data.Response;
@@ -492,7 +504,7 @@ export function createTencentProvider(fetchImpl = fetch) {
         ...(diarized ? { SpeakerDiarization: 1, ...(numSpeakers ? { SpeakerNumber: Math.min(10, numSpeakers) } : {}) } : { SpeakerDiarization: 0 }), // API accepts 1–10 only
       });
       const taskId = submitted?.Data?.TaskId;
-      if (!taskId) throw new SttError('provider/request-failed', 'Tencent CreateRecTask returned no TaskId', { details: submitted });
+      if (!taskId) throw new SttError('provider/request-failed', 'Tencent CreateRecTask returned no TaskId', { details: vendorDetails(submitted) });
       const { deadline, minutes } = pollDeadline(o);
       return pollUntil(o, { what: '腾讯云', pollSeconds: cfg.pollSeconds ?? 5, deadline, minutes }, async () => {
         const data = (await call('DescribeTaskStatus', { TaskId: taskId })).Data;
@@ -505,7 +517,7 @@ export function createTencentProvider(fetchImpl = fetch) {
           wholeTextFallback(segments, data.Result, o.media.durationSeconds);
           return { value: { segments, provider: 'tencent', model: engineType, language: o.job.request.language ?? 'zh', ...diarizationMeta(segments, 'tencent'), raw: o.config.debug ? data : undefined } };
         }
-        if (data?.Status === 3) return { error: new SttError('provider/request-failed', `Tencent task failed: ${data.Msg ?? 'unknown error'}`, { details: data }) };
+        if (data?.Status === 3) return { error: new SttError('provider/request-failed', `Tencent task failed: ${data.Msg ?? 'unknown error'}`, { details: vendorDetails(data) }) };
         return undefined;
       });
     },

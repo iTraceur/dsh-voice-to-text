@@ -1,7 +1,6 @@
 // Shared harness for the smoke scripts that boot the real host entry against a fake cordis
 // context: a credentials service over an in-memory record map, the subprocess bridge, the ctx
 // surface apply() needs, and a localhost HTTP server exposing the host's prefix routes.
-// host-smoke.mjs predates it and keeps its own copy (it also registers a /v1/models vendor route).
 import { spawn as nodeSpawn } from 'node:child_process';
 import { createServer } from 'node:http';
 import { apply } from '../index.js';
@@ -31,9 +30,10 @@ const spawnSubprocess = (/** @type {any} */ spec) => {
 /** Boot the host entry: build the fake cordis ctx, run `apply`, then serve its prefix routes on
  *  127.0.0.1:0 (waits 300 ms for the host to settle before listening, as the copies did).
  *  @param {{ records: Map<string, any>, writable?: boolean, onToolRegister?: (def: any) => void,
- *    errorStack?: boolean, config: any }} o — `errorStack` includes e.stack in 500 bodies (DOM
- *  smoke reports them); `onToolRegister` collects registered tool defs.
- *  @returns {Promise<{ ctx: any, routes: any[], provided: Record<string, any>, server: import('node:http').Server, base: string }>}
+ *    errorStack?: boolean, extraRoutes?: { match: (url: string) => boolean, respond: (req: any, res: import('node:http').ServerResponse) => void }[], config: any }} o —
+ *  `errorStack` includes e.stack in 500 bodies (DOM smoke reports them); `onToolRegister` collects
+ *  registered tool defs; `extraRoutes` answer vendor endpoints (checked before the prefix routes).
+ *  @returns {Promise<{ ctx: any, routes: any[], provided: Record<string, any>, credentials: any, server: import('node:http').Server, base: string }>}
  *  `base` is `http://127.0.0.1:<port><API_PREFIX>`. */
 export async function serveHost(o) {
   const routes = [];
@@ -59,6 +59,8 @@ export async function serveHost(o) {
   apply(ctx, o.config);
   await new Promise((r) => setTimeout(r, 300));
   const server = createServer((/** @type {any} */ req, /** @type {any} */ res) => {
+    const extra = (o.extraRoutes ?? []).find((/** @type {any} */ r) => r.match(req.url));
+    if (extra) { extra.respond(req, res); return; }
     const route = routes.find((r) => r.kind === 'prefix' && (req.url === r.path || req.url.startsWith(`${r.path}/`)));
     if (!route) { res.statusCode = 404; res.end('no route'); return; }
     Promise.resolve(route.handler(req, res)).catch((/** @type {any} */ e) => {
@@ -69,7 +71,7 @@ export async function serveHost(o) {
     });
   });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
-  return { ctx, routes, provided, server, base: `http://127.0.0.1:${server.address().port}${API_PREFIX}` };
+  return { ctx, routes, provided, credentials, server, base: `http://127.0.0.1:${server.address().port}${API_PREFIX}` };
 }
 
 /** Read a fetch response as JSON, falling back to the raw text. */

@@ -121,16 +121,25 @@ function ReassignChip({ seg, speakers, speakerName, onPick, onSplitStart, canSpl
  *  at = index of the right half's first word. */
 /** A segment carries word-level timestamps when its word list has ≥2 entries (a split needs a gap to sit in). */
 const hasWordTimestamps = (/** @type {any} */ seg) => Array.isArray(seg.words) && seg.words.length >= 2;
+/** Sentence-final punctuation — commas deliberately excluded (a comma break would produce clause
+ *  fragments, not sentences). Distinct from align.js SENTENCE_END/MERGE_END, which decide turn
+ *  merging rather than manual split points. */
+const SENTENCE_FINAL = /[。！？…；]/;
 
 function splitCandidates(words) {
-  const gap = (/** @type {number} */ j) => (words[j + 1].start ?? 0) - (words[j].end ?? 0);
+  // Word timestamps are {w, s, e} (src/shared/align.js) — reading .start/.end here silently
+  // zeroed every gap and emptied the candidate list (review HIGH-2).
+  const gap = (/** @type {number} */ j) => (words[j + 1].s ?? 0) - (words[j].e ?? 0);
   const pts = [];
   for (let j = 0; j < words.length - 1; j++) {
-    const punct = /[。！？…；]/.test(words[j].w ?? '');
+    const punct = SENTENCE_FINAL.test(words[j].w ?? '');
     const g = gap(j);
     const localMax = g > 0 && (j === 0 || g >= gap(j - 1)) && (j >= words.length - 2 || g > gap(j + 1));
     if (punct || localMax) pts.push({ at: j + 1, score: (punct ? 10 : 0) + g });
   }
+  // No punctuation and no positive gaps (e.g. words sharing timestamps): the midpoint keeps
+  // rankedCandidates away from an empty list, mirroring charCandidates' fallback below.
+  if (!pts.length) pts.push({ at: Math.floor(words.length / 2), score: 0 });
   return pts;
 }
 
@@ -140,7 +149,7 @@ function charCandidates(text) {
   const chars = [...(text ?? '')];
   const pts = [];
   for (let j = 0; j < chars.length - 1; j++) {
-    if (/[。！？…；，]/.test(chars[j])) pts.push({ at: j + 1, score: /[。！？…；]/.test(chars[j]) ? 10 : 1 });
+    if (/[。！？…；，]/.test(chars[j])) pts.push({ at: j + 1, score: SENTENCE_FINAL.test(chars[j]) ? 10 : 1 });
   }
   if (!pts.length) pts.push({ at: Math.floor(chars.length / 2), score: 0 });
   return pts;
@@ -173,23 +182,16 @@ const TurnSection = React.memo(function TurnSection({ turn, activeSegId, speaker
             <p key={seg.id ?? i} className="stt-seg" data-active={i === activeSegId ? 'true' : undefined}
               data-lowconf={multi && seg.speakerConfidence != null && seg.speakerConfidence < LOW_CONFIDENCE ? 'true' : undefined}
               onClick={() => seek(Math.max(0, seg.start - 0.25))}>
-              {multi && speakers.length > 1 ? <ReassignChip seg={seg} speakers={speakers} speakerName={speakerName} onPick={onPick} onSplitStart={onSplitStart} canSplit={!splitting && (hasWordTimestamps(seg) || (seg.text ?? '').length >= 2)} /> : null}
+              {multi && speakers.length > 1 && splitSegId < 0 ? <ReassignChip seg={seg} speakers={speakers} speakerName={speakerName} onPick={onPick} onSplitStart={onSplitStart} canSplit={!splitting && (hasWordTimestamps(seg) || (seg.text ?? '').length >= 2)} /> : null}
               <span className="stt-seg-time">{clock(seg.start)}</span>
               <span className="stt-seg-text">
                 {splitting
-                  ? (splitCharMode
-                    ? [...(seg.text ?? '')].map((ch, j) => (
-                      <React.Fragment key={j}>
-                        {j === splitAt ? <span className="stt-split-line" aria-hidden="true" /> : null}
-                        <span className="stt-split-word" onClick={(e) => { e.stopPropagation(); onSplitAt(j); }}>{ch}</span>
-                      </React.Fragment>
-                    ))
-                    : seg.words.map((w, j) => (
-                      <React.Fragment key={j}>
-                        {j === splitAt ? <span className="stt-split-line" aria-hidden="true" /> : null}
-                        <span className="stt-split-word" onClick={(e) => { e.stopPropagation(); onSplitAt(j); }}>{w.w}</span>
-                      </React.Fragment>
-                    )))
+                  ? (splitCharMode ? [...(seg.text ?? '')] : seg.words.map((w) => w.w)).map((unit, j) => (
+                    <React.Fragment key={j}>
+                      {j === splitAt ? <span className="stt-split-line" aria-hidden="true" /> : null}
+                      <span className="stt-split-word" onClick={(e) => { e.stopPropagation(); onSplitAt(j); }}>{unit}</span>
+                    </React.Fragment>
+                  ))
                   : seg.text}
               </span>
               {lastSplit != null && seg.id === lastSplit && multi ?
@@ -310,7 +312,13 @@ export function Transcript({ job, transcript, onBack, onRename, onReassign, onRe
       if (!rootRef.current) return; // reader unmounted (component gone) — the listener goes with it
       // NOTE: no `contains(el)` check here — after a slider click focus usually lands on <body>,
       // which is NOT inside the reader; requiring containment reintroduced the dead shortcuts.
-      if (el instanceof HTMLInputElement && el.type === 'range') { el.blur(); } // a seek slider keeps focus after drag and would eat Space/arrows
+      if (el instanceof HTMLInputElement && el.type === 'range') {
+        // A seek slider keeps focus after a drag. Hand the native keys back (arrows/Home/End/
+        // PageUp/PageDown fine-step the slider — blur() here stole them from keyboard users,
+        // review HIGH-3) and keep only Space as the global play/pause toggle.
+        if (e.code === 'Space') { e.preventDefault(); handlers.current.toggle(); }
+        return;
+      }
       if (el instanceof HTMLElement && (el.isContentEditable || /^(TEXTAREA|SELECT)$/.test(el.tagName))) return;
       if (el instanceof HTMLInputElement && el.type !== 'range') return;
       const { toggle: tog, jump: jmp } = handlers.current;
@@ -336,6 +344,9 @@ export function Transcript({ job, transcript, onBack, onRename, onReassign, onRe
     if (idx < 0) return;
     const scope = rest ? segments.slice(idx) : [seg];
     const changes = scope.filter((s) => s.speaker !== speaker).map((s) => ({ id: s.id, speaker }));
+    // Rest-of-turn picks rewrite many sentences at once with no undo — confirm before a large
+    // batch; single-segment picks stay one-click. (review L7)
+    if (rest && changes.length > 3 && !window.confirm(t('reader.reassignConfirm', { n: changes.length }))) return;
     // Same contract as splitConfirm: the App-level handler toasts failures; swallow the rejection
     // so a failed "from here on" pick never becomes an unhandled rejection.
     if (changes.length) Promise.resolve(reassignRef.current?.(changes)).catch(() => {});

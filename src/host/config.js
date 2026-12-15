@@ -3,7 +3,7 @@
  * credential store under the keys in `CREDENTIAL_KEYS` and are edited from the plugin page.
  */
 import Schema from '@deepseek-ai/schemastery';
-import { DEFAULT_HALLUCINATION_PHRASES } from '../shared/constants.js';
+import { DEFAULT_HALLUCINATION_PHRASES, PROVIDER_DEFAULT_BASE_URLS } from '../shared/constants.js';
 import { DEFAULT_DIARIZATION, DIARIZATION_RANGES, MODEL_CATALOG, MODEL_ORIGINS } from '../shared/models.js';
 
 const provider = (list) => Schema.union(list).description('Which provider handles a new job by default.');
@@ -78,7 +78,7 @@ export const Config = Schema.object({
 
   providers: Schema.object({
     openai: Schema.object({
-      baseUrl: Schema.string().pattern(/^https:\/\/./).default('https://api.openai.com/v1'),
+      baseUrl: Schema.string().pattern(/^https:\/\/./).default(PROVIDER_DEFAULT_BASE_URLS.openai),
       model: Schema.string().default('gpt-4o-transcribe'),
       responseFormat: Schema.union(['auto', 'verbose_json', 'json', 'text']).description('Response format for /audio/transcriptions; auto = verbose_json unless the model is gpt-4o*.').default('auto'),
       temperature: num(0, 0, 1, 0.1).description('Sampling temperature (0 = greedy).'),
@@ -86,7 +86,7 @@ export const Config = Schema.object({
       unitFallback: Schema.boolean().description('Fall back to per-unit uploads when the file is too large or timestamps are unavailable.').default(true),
     }),
     dashscope: Schema.object({
-      baseUrl: Schema.string().pattern(/^https:\/\/./).default('https://dashscope.aliyuncs.com'), // provider appends /api/v1/... itself
+      baseUrl: Schema.string().pattern(/^https:\/\/./).default(PROVIDER_DEFAULT_BASE_URLS.dashscope), // provider appends /api/v1/... itself
       workspaceId: Schema.string().description('Bailian workspace subdomain for model listing (console → API Key management). Empty = use the compatible-mode listing.').default(''),
       model: Schema.string().default('paraformer-v2'),
       enableSpeakerDiary: Schema.boolean().description('Use DashScope built-in speaker diarization instead of the local one.').default(false),

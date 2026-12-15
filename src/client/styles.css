@@ -6,9 +6,10 @@
    ───────────────────────────────────────────────────────────────────────────── */
 
 /* 0 · tokens ---------------------------------------------------------------- */
-/* No horizontal page scroll, ever: an overflowing child (long error text, a menu mid-flip)
-   must never stretch the host page — clip instead of scroll. */
-body { overflow-x: clip; }
+/* No horizontal scroll from our subtree, ever: an overflowing child (long error text, a menu
+   mid-flip) must never stretch the host page — clip at the panel root instead of body, which
+   would reach the host page's own overflow behaviour (review M3). */
+.stt-root { overflow-x: clip; }
 
 .stt-root {
   /* surface */

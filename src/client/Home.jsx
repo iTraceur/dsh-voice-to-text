@@ -2,7 +2,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { api } from './api.js';
 import { t } from './i18n.js';
-import { CLOUD_ORDER, CLOUD_PROVIDERS, LOCAL_ORDER } from '../shared/index.js';
+import { ASR_MODEL_KINDS, CLOUD_ORDER, CLOUD_PROVIDERS, LOCAL_ORDER } from '../shared/index.js';
 import { Button, Callout, Chips, Field, HitOverlay, Icon, IconButton, Meter, NumberInput, SectionLabel, Select, Spinner, Toggle, bytes, clock, cx, dateLong, stamp, engineLabel} from './components.jsx';
 import { languageOptions } from './Transcript.jsx';
 
@@ -108,9 +108,8 @@ export function pct(job) {
 }
 
 /* ───────────────────── composer ───────────────────── */
-const CLOUD_RANK = (/** @type {string} */ id) => { const i = CLOUD_ORDER.indexOf(id); return i < 0 ? CLOUD_ORDER.length : i; };
-const LOCAL_RANK = (/** @type {string} */ id) => { const i = LOCAL_ORDER.indexOf(id); return i < 0 ? LOCAL_ORDER.length : i; };
-const rank = (/** @type {any} */ p) => (p.cloud ? CLOUD_ORDER.length + CLOUD_RANK(p.id) : LOCAL_RANK(p.id));
+const rankIn = (/** @type {string[]} */ order, /** @type {string} */ id) => { const i = order.indexOf(id); return i < 0 ? order.length : i; };
+const rank = (/** @type {any} */ p) => (p.cloud ? CLOUD_ORDER.length + rankIn(CLOUD_ORDER, p.id) : rankIn(LOCAL_ORDER, p.id));
 function EngineGroup({ title, items, value, onChange }) {
   if (items.length === 0) return null;
   return (
@@ -277,7 +276,7 @@ export function Home({ jobs, config, providers, env, draft, setDraft, uploading,
 
 // Catalog kinds whose model download belongs to the transcription step; the rest (vad,
 // diarization, embedding) load inside diarizing.
-const ASR_KINDS = new Set(['whisper', 'paraformer', 'sensevoice', 'punctuation']);
+const ASR_KINDS = new Set(ASR_MODEL_KINDS);
 
 /* ───────────────────── stage card (job in flight) ───────────────────── */
 export function Progress({ job, onCancel }) {

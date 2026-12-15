@@ -1,15 +1,19 @@
 // Lists the transcription models a cloud provider currently offers, so the settings UI can offer live choices
 // instead of a preset list that goes stale. Providers without a listing endpoint answer from presets only.
 import { request as httpsRequest } from 'node:https';
+import { request as httpRequest } from 'node:http';
 import { SttError } from '../shared/errors.js';
-import { PROVIDER_MODEL_PRESETS, dedupeByValue, normalizeModelPreset, providerModelListSupported } from '../shared/models.js';
+import { PROVIDER_DEFAULT_BASE_URLS } from '../shared/constants.js';
 import { stripTrailingSlash } from '../shared/format.js';
-import { raceTimeout } from '../shared/http.js';
+import { raceTimeout, timeoutError } from '../shared/http.js';
+import { DASHSCOPE_DROP, PROVIDER_MODEL_LIST_FILTERS, PROVIDER_MODEL_PRESETS, dedupeByValue, normalizeModelPreset, providerModelListSupported } from '../shared/models.js';
 import { httpFailure } from './errors.js';
 import { dashscopeBase } from './providers/cloud.js';
 
 /**
- * Plain node:https GET returning the `{ ok, status, text() }` slice of the fetch Response shape.
+ * Plain node http(s) GET returning the `{ ok, status, text() }` slice of the fetch Response shape.
+ * The transport follows the URL protocol, so self-hosted OpenAI-compatible endpoints (LAN
+ * llama.cpp servers etc.) on plain http keep working; vendor hosts stay on https.
  * Deliberately not the harness fetch bridge: bridge behaviour for uncommon vendor subdomains is
  * opaque (it can hang past any sane deadline), while a model listing is a small one-shot JSON GET
  * that must fail fast and visibly. Injectable `fetchImpl` (tests) keeps full Response semantics.
@@ -20,7 +24,8 @@ async function directFetch(url, opts = {}) {
   const headers = opts.headers ?? {};
   const timeoutMs = opts.timeoutMs ?? LIST_TIMEOUT_MS;
   return new Promise((resolve, reject) => {
-    const req = httpsRequest(url, { method: 'GET', headers }, (res) => {
+    const request = new URL(url).protocol === 'https:' ? httpsRequest : httpRequest;
+    const req = request(url, { method: 'GET', headers }, (res) => {
       const chunks = [];
       res.on('data', (c) => chunks.push(c));
       res.on('end', () => {
@@ -29,7 +34,7 @@ async function directFetch(url, opts = {}) {
         resolve({ ok, status: res.statusCode ?? 0, text: async () => text });
       });
     });
-    req.setTimeout(timeoutMs, () => req.destroy(new SttError('provider/request-failed', `no response within ${timeoutMs / 1000}s`, { retryable: true })));
+    req.setTimeout(timeoutMs, () => req.destroy(timeoutError(timeoutMs)));
     req.on('error', (e) => reject(e instanceof SttError ? e : new SttError('provider/request-failed', `Could not reach ${url}: ${e?.message ?? e}`, { retryable: true })));
     if (opts.signal) {
       if (opts.signal.aborted) { req.destroy(); reject(opts.signal.reason ?? new SttError('provider/request-failed', 'aborted')); return; }
@@ -39,24 +44,11 @@ async function directFetch(url, opts = {}) {
   });
 }
 
-/** Base URL used when the saved config has none. */
-const DEFAULT_BASE_URL = {
-  openai: 'https://api.openai.com/v1',
-  dashscope: 'https://dashscope.aliyuncs.com/api/v1',
-};
-
 /** Hard deadline for one model-listing HTTP round trip (the race guard covers injected fetches that ignore it). */
 const LIST_TIMEOUT_MS = 8000;
 
-// Channel filters per provider. dashscope: the plugin runs recording-file transcription over REST,
-// so realtime websocket models and realtime-understanding flashes (asr-flash without -filetrans)
-// must not be offered; sensevoice-v1 only speaks the local protocol. Everything else goes through.
-// One drop predicate serves both listings (OpenAI-compatible and MaaS) so they cannot drift.
-const DASHSCOPE_DROP = (/** @type {string} */ x) => /realtime/i.test(x) || /sensevoice/i.test(x) || /asr-flash(?!-filetrans)/.test(x);
-const LIST_KEEP = {
-  openai: (x) => /asr|transcri|whisper|speech/i.test(x),
-  dashscope: (x) => /asr|paraformer|fun-asr/i.test(x) && !DASHSCOPE_DROP(x),
-};
+/** Hard cap on MaaS listing pages: a vendor total anomaly must never spin the paginator forever. */
+const MAX_LIST_PAGES = 20;
 
 /**
  * @param {{ id: string, cfg?: Record<string, any>, secrets: { get(id: string, field: string): Promise<string | undefined> },
@@ -75,13 +67,17 @@ export async function listProviderModels({ id, cfg = {}, secrets, credentials, f
   if (!apiKey) {
     throw new SttError('provider/credentials-missing', `No API key configured for ${id}`);
   }
-  const base = stripTrailingSlash(String(cfg.baseUrl ?? DEFAULT_BASE_URL[id] ?? ''));
+  const base = stripTrailingSlash(String(cfg.baseUrl ?? PROVIDER_DEFAULT_BASE_URLS[id] ?? ''));
   // Same realm caveat as service.testProvider: never hand an AbortSignal to the bridge fetch.
   // directFetch enforces its own socket-level deadline; only injected fetches (tests, bridges)
-  // need the promise-level race on top.
+  // need the promise-level race on top. The Authorization header is attached in one place ahead
+  // of the branch, so the production (directFetch) path and injected test fetches cannot drift
+  // apart — a divergence here previously shipped listings without the API key (always 401).
+  const headers = { authorization: `Bearer ${apiKey}` };
+  const baseFetch = (/** @type {string} */ url) => fetchImpl(url, { headers });
   const timedFetch = fetchImpl === directFetch
-    ? fetchImpl
-    : (/** @type {string} */ url) => raceTimeout(fetchImpl(url, { headers: { authorization: `Bearer ${apiKey}` } }), LIST_TIMEOUT_MS, () => new SttError('provider/request-failed', `no response within ${LIST_TIMEOUT_MS / 1000}s`, { retryable: true }));
+    ? baseFetch
+    : (/** @type {string} */ url) => raceTimeout(baseFetch(url), LIST_TIMEOUT_MS, () => timeoutError(LIST_TIMEOUT_MS));
   const fetchJson = async (/** @type {string} */ url) => {
     let res;
     try {
@@ -106,12 +102,18 @@ export async function listProviderModels({ id, cfg = {}, secrets, credentials, f
   // transcription models at all.
   // Typed-but-unsaved workspace counts too, so the listing can be tried before ⌘S.
   const workspace = typed('workspaceId') ?? String(cfg.workspaceId ?? '').trim();
+  // Workspace ids are console-issued slugs (letters/digits/hyphen). Whitelist them before they
+  // reach the URL: a crafted value containing `/`, `.` or `@` could otherwise rewrite the host
+  // of a request that carries the API key (SSRF → credential theft).
+  if (workspace && !/^[a-zA-Z0-9][a-zA-Z0-9-]{0,63}$/.test(workspace)) {
+    throw new SttError('provider/invalid-input', `Invalid DashScope workspace id "${workspace}" (expected letters, digits, hyphens)`);
+  }
   if (id === 'dashscope' && workspace) {
     const maasUrl = `https://${workspace}.cn-beijing.maas.aliyuncs.com/api/v1/models`;
     const models = [];
     let total = 0;
     let pageNo = 1;
-    for (;;) {
+    for (; pageNo <= MAX_LIST_PAGES; pageNo += 1) {
       const body = /** @type {any} */ (await fetchJson(`${maasUrl}?capabilities=ASR&page_no=${pageNo}&page_size=100`));
       if (body?.success === false || body?.code) {
         throw new SttError('provider/request-failed', `Model list request failed (${body?.code ?? 'unknown'}: ${body?.message ?? 'no message'})`);
@@ -124,8 +126,9 @@ export async function listProviderModels({ id, cfg = {}, secrets, credentials, f
         models.push({ value, label: label && label !== value ? label : value });
       }
       total = Number(body?.output?.total ?? 0);
-      if (!rows.length || pageNo * 100 >= total) break;
-      pageNo += 1;
+      // A non-numeric total would turn the page-bound check into NaN (always false) and the
+      // paginator would only stop on an empty page — treat any such anomaly as the last page.
+      if (!rows.length || !Number.isFinite(total) || pageNo * 100 >= total) break;
     }
     const merged = dedupeByValue(models, presets);
     return { supported: true, models: merged, source: 'remote', fetched: models.length, total };
@@ -139,7 +142,7 @@ export async function listProviderModels({ id, cfg = {}, secrets, credentials, f
   const body = await fetchJson(url);
   const rows = Array.isArray(body?.data) ? body.data : Array.isArray(body?.models) ? body.models : [];
   const ids = rows.map((/** @type {any} */ row) => (typeof row === 'string' ? row : String(row?.id ?? row?.name ?? ''))).filter(Boolean);
-  const hits = ids.filter(LIST_KEEP[id]).map((x) => ({ value: x, label: x }));
+  const hits = ids.filter(PROVIDER_MODEL_LIST_FILTERS[id]).map((x) => ({ value: x, label: x }));
   // presets win dedup so their labels survive even when the vendor lists the same id
   const models = dedupeByValue(hits, presets);
   return { supported: true, models, source: 'remote', fetched: hits.length, total: ids.length };

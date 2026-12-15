@@ -7,7 +7,7 @@ import { basename } from 'node:path';
 import { PLAYABLE_MIME } from '../shared/constants.js';
 import { SttError } from './errors.js';
 
-export { readBody, readJson, raceTimeout } from '../shared/http.js';
+export { readBody, readJson, raceTimeout, timeoutError } from '../shared/http.js';
 
 /** Shared response envelope: status, content type/length, `no-store`, then the caller's headers. */
 function send(/** @type {import('node:http').ServerResponse} */ res, /** @type {number} */ status, /** @type {Buffer} */ data, /** @type {string} */ type, /** @type {Record<string, string>} */ headers) {
@@ -41,6 +41,9 @@ export function sendError(res, e) {
 export function statusFor(code) {
   if (code === 'upload/invalid-file' || code === 'upload/too-large' || code === 'upload/too-long') return 400;
   if (code === 'provider/consent-required') return 403;
+  // Malformed provider settings (a workspace id failing the whitelist, …) are the caller's
+  // fixable input mistake: 400, not a transient 500.
+  if (code === 'provider/invalid-input') return 400;
   if (code === 'provider/credentials-missing' || code === 'provider/auth-failed') return 401;
   if (code === 'provider/rate-limited') return 429;
   // Exhausted quota needs user action (recharge, switch to a free-tier engine): a fixable

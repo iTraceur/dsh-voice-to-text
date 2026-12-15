@@ -1,72 +1,31 @@
 // Host-level integration check: runs the real Host entry (index.js) against a fake cordis context and a real
 // HTTP server, then walks the API end to end — upload → submit → poll → transcript → download → audio range →
 // rename → re-diarise → Agent tools. Usage: node scripts/host-smoke.mjs [dataRoot] [whisperModel] [provider] [audio]
-import { spawn as nodeSpawn } from 'node:child_process';
-import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
-import { apply } from '../index.js';
-import { API_PREFIX } from '../src/shared/constants.js';
+import { serveHost, json } from './host-harness.mjs';
 
 const dataRoot = process.argv[2] ?? '/tmp/dsh-voice-to-text-host';
 const whisperModel = process.argv[3] ?? 'tiny';
 const providerId = process.argv[4] ?? 'whisper';
 const audio = process.argv[5] ?? '/tmp/dsh-voice-to-text-test/dialogue.wav';
 
-const routes = [];
-const provided = {};
 // stands in for a vendor's model-list endpoint during the "vendor model lists" section
 const VENDOR_MODELS = ['gpt-4o-mini-transcribe', 'gpt-4.1', 'whisper-1', 'gpt-4o-transcribe', 'text-embedding-3-large'];
 const tools = new Map();
 const records = new Map();
-const credentials = {
-  resolve: async () => undefined,
-  readRecord: async (k) => records.get(k),
-  describeRecord: async (k) => ({ configured: records.has(k), writable: true }),
-  listRecords: async () => [...records.keys()],
-  modifyRecord: async (k, fn) => { const next = await fn(records.get(k)); if (next) records.set(k, next); else records.delete(k); },
-  deleteRecord: async (k) => records.delete(k),
-};
-const services = {
-  credentials,
-  // Mimics the DSH subprocess handle (done/terminate) on top of node:child_process.
-  subprocess: {
-    spawn(spec) {
-      const child = nodeSpawn(spec.argv[0], spec.argv.slice(1), { cwd: spec.cwd, env: spec.env, stdio: ['ignore', 'pipe', 'pipe'] });
-      return { stdout: child.stdout, stderr: child.stderr, done: new Promise((r) => child.on('exit', (exitCode, signal) => r({ exitCode, signal }))), terminate: () => child.kill('SIGKILL') };
-    },
-  },
-  tools: { register(def) { tools.set(def.name, def); } },
-};
-const ctx = {
-  effect(fn) { return fn(); },
-  subprocess: services.subprocess,
-  credentials,
-  get(name) { return services[name]; },
-  inject(names, callback) { return names.every((n) => services[n]) ? callback(ctx) : undefined; },
-  provide(name, value) { provided[name] = value; },
-  fiber: { entry: null },
-  connection: { requestRejection: () => undefined },
-  webServer: { register({ kind, path, handler }) { routes.push({ kind, path, handler }); return () => {}; } },
-  logger: console,
-};
-
-apply(ctx, { dataRoot, modelOrigins: ['https://hf-mirror.com', 'https://huggingface.co'], whisperModel, defaultProvider: providerId, output: { formats: ['md', 'srt', 'json', 'txt'] } });
-await new Promise((r) => setTimeout(r, 300));
-
-const PREFIX = API_PREFIX;
-const server = createServer((req, res) => {
-  if (req.url === '/v1/models') { res.setHeader('content-type', 'application/json'); res.end(JSON.stringify({ data: VENDOR_MODELS.map((id) => ({ id })) })); return; }
-  const route = routes.find((r) => r.kind === 'prefix' && (req.url === r.path || req.url.startsWith(`${r.path}/`)));
-  if (!route) { res.statusCode = 404; res.end('no route'); return; }
-  Promise.resolve(route.handler(req, res)).catch((e) => { res.statusCode = 500; res.end(JSON.stringify({ error: { code: e.code, message: e.message, stack: e.stack } })); });
+const { provided, credentials, server, base } = await serveHost({
+  records, writable: true, errorStack: true,
+  onToolRegister: (def) => tools.set(def.name, def),
+  extraRoutes: [{
+    match: (url) => url === '/v1/models',
+    respond: (req, res) => { res.setHeader('content-type', 'application/json'); res.end(JSON.stringify({ data: VENDOR_MODELS.map((id) => ({ id })) })); },
+  }],
+  config: { dataRoot, modelOrigins: ['https://hf-mirror.com', 'https://huggingface.co'], whisperModel, defaultProvider: providerId, output: { formats: ['md', 'srt', 'json', 'txt'] } },
 });
-await new Promise((r) => server.listen(0, '127.0.0.1', r));
-const base = `http://127.0.0.1:${server.address().port}${PREFIX}`;
 
 let failures = 0;
 const check = (ok, what) => { console.log(`${ok ? '  ✓' : '  ✗'} ${ok ? '' : ' '}${what}`); if (!ok) failures++; };
-const json = async (res) => { const text = await res.text(); try { return JSON.parse(text); } catch { return text; } };
 
 console.log('env'); {
   const env = await json(await fetch(`${base}/env`));
@@ -162,10 +121,11 @@ console.log('vendor model lists'); {
   check(fixed.supported === false && Array.isArray(fixed.models), 'vendors without a list endpoint report presets only');
   check(fixed.models?.length === 0, `xfyun has no model choice (${fixed.models?.length} models)`);
   await credentials.modifyRecord('stt-transcriber/openai', () => ({ kind: 'grant', payload: { apiKey: 'test-key' } }));
-  provided.stt.config.providers.openai.baseUrl = `${base.split(PREFIX)[0]}/v1`;
+  provided.stt.config.providers.openai.baseUrl = `${new URL(base).origin}/v1`;
   const live = await json(await fetch(`${base}/providers/openai/models`));
   check(live.source === 'remote' && live.fetched === 3, `fetched from the vendor: ${live.source}, ${live.fetched} of ${live.total}`);
-  check(['whisper-1', 'gpt-4o-mini-transcribe', 'gpt-4o-transcribe-diarize'].every((id) => live.models?.includes(id)) && !live.models?.includes('gpt-4.1'), `merged with presets and filtered to speech: ${live.models?.join(',')}`);
+  // 60f8782: listings normalize to {value,label} (labels feed the picker's grey line).
+  check(['whisper-1', 'gpt-4o-mini-transcribe', 'gpt-4o-transcribe-diarize'].every((id) => live.models?.some((m) => (m?.value ?? m) === id)) && !live.models?.some((m) => (m?.value ?? m) === 'gpt-4.1'), `merged with presets and filtered to speech: ${(live.models ?? []).map((m) => m?.value ?? m).join(',')}`);
 }
 
 console.log('typed credentials, relay order, cloud consent'); {

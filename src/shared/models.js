@@ -197,9 +197,23 @@ export const PROVIDER_MODEL_PRESETS = Object.freeze({
   ],
 });
 
+/** Channel filter per model-listing provider. dashscope: the plugin runs recording-file
+ *  transcription over REST, so realtime websocket models and realtime-understanding flashes
+ *  (asr-flash without -filetrans) must not be offered; sensevoice-v1 only speaks the local
+ *  protocol. Everything else goes through. One drop predicate serves both listings
+ *  (OpenAI-compatible and MaaS) so they cannot drift. */
+export const DASHSCOPE_DROP = (/** @type {string} */ x) => /realtime/i.test(x) || /sensevoice/i.test(x) || /asr-flash(?!-filetrans)/.test(x);
+
+/** Which providers expose a model-listing endpoint the plugin knows how to read, and the channel
+ *  filter each listing applies. */
+export const PROVIDER_MODEL_LIST_FILTERS = /** @type {Record<string, (x: string) => boolean>} */ ({
+  openai: (x) => /asr|transcri|whisper|speech/i.test(x),
+  dashscope: (x) => /asr|paraformer|fun-asr/i.test(x) && !DASHSCOPE_DROP(x),
+});
+
 /** Whether the provider exposes a model-listing endpoint the plugin knows how to read. @param {string} id */
 export function providerModelListSupported(id) {
-  return id === 'openai' || id === 'dashscope';
+  return Object.hasOwn(PROVIDER_MODEL_LIST_FILTERS, id);
 }
 
 /** A preset entry may be a plain model id or `{ value, label }`; normalize to the latter form.

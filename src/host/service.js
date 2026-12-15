@@ -6,18 +6,17 @@ import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { copyFile, mkdir, readdir, readFile, rm, stat } from 'node:fs/promises';
 import { basename, extname, join, resolve, sep } from 'node:path';
-import { ACTIVE_STATES, CLOUD_PROVIDERS, PROVIDER_IDS, PROVIDER_LABELS, PROVIDER_SECRET_SCOPE, SECRET_SCOPES, TERMINAL_STATES } from '../shared/constants.js';
-import { extensionOf, sanitizeFileName } from '../shared/format.js';
+import { ACTIVE_STATES, CLOUD_PROVIDERS, LOCAL_PROVIDERS, PROVIDER_DEFAULT_BASE_URLS, PROVIDER_IDS, PROVIDER_LABELS, PROVIDER_SECRET_SCOPE, SECRET_SCOPES, TERMINAL_STATES } from '../shared/constants.js';
+import { extensionOf, sanitizeFileName, stripTrailingSlash } from '../shared/format.js';
 import { render } from '../shared/formats.js';
 import { DEFAULT_MODELS, MODEL_CATALOG, catalogEntry, entrySize } from '../shared/models.js';
+import { writeAtomic } from '../shared/fs.js';
 import { SttError, httpFailure, toSttError } from './errors.js';
 import { remuxFaststart, resolveFfmpeg } from './ffmpeg.js';
-import { playableType, raceTimeout } from './http.js';
+import { playableType, raceTimeout, timeoutError } from './http.js';
 import { dashscopeBase } from './providers/cloud.js';
-import { writeAtomic } from './providers/local-common.js';
 import { createSecrets } from './secrets.js';
 import { listProviderModels } from './provider-models.js';
-import { LOCAL_PROVIDERS } from '../shared/constants.js';
 import { parseStoredJson, rediarizeRecovery } from './pipeline.js';
 import { chooseUploaders } from './uploaders.js';
 
@@ -530,7 +529,7 @@ export class SttService {
 
   /** Last model-list calls on disk — the one runtime side we CAN observe when the UI misbehaves. */
   async logModelListDebug(id, credentials, result) {
-    if (!this.config.debug) return; // same gate as pipeline.logDiarizeDebug
+    if (!this.config.debug) return; // same gate as pipeline.debugDump
     try {
       const path = join(this.dataRoot, 'model-list-debug.json');
       let log = [];
@@ -555,11 +554,11 @@ export class SttService {
     // validate the realm of the signal and reject it ("signals[0] is not of type AbortSignal").
     // Time out with a plain race instead (shared raceTimeout).
     const PROBE_TIMEOUT_MS = 15000;
-    const probeTimeout = (/** @type {Promise<any>} */ p) => raceTimeout(p, PROBE_TIMEOUT_MS, () => new SttError('provider/request-failed', `no response within ${PROBE_TIMEOUT_MS / 1000}s`, { retryable: true }));
+    const probeTimeout = (/** @type {Promise<any>} */ p) => raceTimeout(p, PROBE_TIMEOUT_MS, () => timeoutError(PROBE_TIMEOUT_MS));
     if (id === 'openai') {
       const key = await this.secrets.get('openai', 'apiKey');
       if (!key) throw new SttError('provider/credentials-missing', 'API Key 未设置');
-      const res = await probeTimeout(fetchImpl(`${cfg.baseUrl.replace(/\/$/, '')}/models`, { headers: { authorization: `Bearer ${key}` } }));
+      const res = await probeTimeout(fetchImpl(`${stripTrailingSlash(cfg.baseUrl)}/models`, { headers: { authorization: `Bearer ${key}` } }));
       if (!res.ok) throw httpFailure(res.status, `HTTP ${res.status}`);
       return { ok: true, detail: `HTTP ${res.status}` };
     }
@@ -567,7 +566,7 @@ export class SttService {
       const key = await this.secrets.get('dashscope', 'apiKey');
       if (!key) throw new SttError('provider/credentials-missing', 'API Key 未设置');
       // cfg.baseUrl is the bare domain (providers append /api/v1/... themselves) — testProvider must too.
-      const dashBase = dashscopeBase(cfg.baseUrl ?? 'https://dashscope.aliyuncs.com');
+      const dashBase = dashscopeBase(cfg.baseUrl ?? PROVIDER_DEFAULT_BASE_URLS.dashscope);
       const res = await probeTimeout(fetchImpl(`${dashBase}/api/v1/uploads?action=getPolicy&model=${encodeURIComponent(cfg.model)}`, { headers: { authorization: `Bearer ${key}` } }));
       if (!res.ok) throw httpFailure(res.status, `HTTP ${res.status}`);
       return { ok: true, detail: `HTTP ${res.status}` };
