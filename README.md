@@ -1,10 +1,11 @@
 # dsh-voice-to-text — 语音转逐字稿
 
+[![DeepSeek Harness 0.3.x](https://img.shields.io/badge/DeepSeek%20Harness-0.3.x-111?style=flat-square)](https://github.com/deepseek-ai/deepseek-harness) [![npm](https://img.shields.io/badge/npm-dsh--voice--to--text-CB3837?style=flat-square)](https://www.npmjs.com/package/dsh-voice-to-text) [![MIT](https://img.shields.io/badge/License-MIT-111?style=flat-square)](LICENSE)
+
 **把会议、访谈、播客、通话录音变成带说话人分离、带时间戳的逐字稿。**
 
 本地离线识别（Paraformer / SenseVoice / Whisper，纯 sherpa-onnx，无需 Python）· 云端 ASR（OpenAI 兼容接口、阿里云百炼、火山引擎、腾讯云、讯飞）· 说话人分离 · 播放器逐句跟读 · md / srt / txt / json 导出 · Agent 工具
 
-[![DeepSeek Harness 0.3.x](https://img.shields.io/badge/DeepSeek%20Harness-0.3.x-111?style=flat-square)](https://github.com/deepseek-ai/deepseek-harness) [![npm](https://img.shields.io/badge/npm-dsh--voice--to--text-CB3837?style=flat-square)](https://www.npmjs.com/package/dsh-voice-to-text) [![MIT](https://img.shields.io/badge/License-MIT-111?style=flat-square)](LICENSE)
 
 dsh-voice-to-text 是一个 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 插件。拖入一个音频/视频文件，选一个识别引擎，得到一份可校对、可跳播、可导出的逐字稿；也可以让 Agent 直接用 `transcribe_audio` 处理本地路径或下载链接。所有本地识别都在你的电脑上完成，音频不出机器。
 
@@ -151,6 +152,21 @@ test/                    node --test 单元测试
 
 任务失败时 `job.error.code` 为稳定错误码：`env/ffmpeg-missing`、`env/no-audio-stream`、`env/decode-failed`、`env/tar-missing`、`model/download-failed`、`model/checksum-mismatch`、`engine/start-failed`、`provider/credentials-missing`、`provider/consent-required`、`provider/auth-failed`、`provider/rate-limited`、`provider/quota`、`provider/request-failed`、`provider/unknown`、`input/unsupported`、`upload/too-large`、`upload/too-long`、`upload/invalid-file`、`upload/no-uploader`、`job/busy`、`job/not-found`、`job/invalid-state`、`job/cancelled`、`job/interrupted`、`job/wav-missing`、`internal`。`retryable` 为真时页面与工具会提示可重试。
 
-## License
+---
 
-[MIT](LICENSE)
+## 反馈与交流
+
+如使用中遇到问题或有更好的想法，欢迎提 [Issue](https://github.com/iTraceur/dsh-voice-to-text/issues) 或 PR，请附上 DSH 与插件版本、复现步骤；界面问题可附完整截图。
+
+也欢迎加微信交流（备注「**语音逐字稿**」）：
+
+<div align="center">
+  <img src="https://raw.githubusercontent.com/iTraceur/dsh-voice-to-text/main/assets/wechat-author.png" width="172" alt="作者微信二维码"><br>
+  <sub><b>iTraceur</b> · 加好友请备注「语音逐字稿」</sub>
+</div>
+
+---
+
+## 许可证与致谢
+
+本项目采用 [MIT 许可证](LICENSE) 开源。感谢 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 提供插件宿主能力，也感谢 [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) 与 Paraformer、SenseVoice、Whisper、pyannote 等开源语音模型与工具，让「音频不出本机」的本地识别成为可能。
