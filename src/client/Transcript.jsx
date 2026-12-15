@@ -182,7 +182,7 @@ const TurnSection = React.memo(function TurnSection({ turn, activeSegId, speaker
             <p key={seg.id ?? i} className="stt-seg" data-active={i === activeSegId ? 'true' : undefined}
               data-lowconf={multi && seg.speakerConfidence != null && seg.speakerConfidence < LOW_CONFIDENCE ? 'true' : undefined}
               onClick={() => seek(Math.max(0, seg.start - 0.25))}>
-              {multi && speakers.length > 1 && splitSegId < 0 ? <ReassignChip seg={seg} speakers={speakers} speakerName={speakerName} onPick={onPick} onSplitStart={onSplitStart} canSplit={!splitting && (hasWordTimestamps(seg) || (seg.text ?? '').length >= 2)} /> : null}
+              {multi && speakers.length > 1 && (splitSegId ?? -1) < 0 ? <ReassignChip seg={seg} speakers={speakers} speakerName={speakerName} onPick={onPick} onSplitStart={onSplitStart} canSplit={!splitting && (hasWordTimestamps(seg) || (seg.text ?? '').length >= 2)} /> : null}
               <span className="stt-seg-time">{clock(seg.start)}</span>
               <span className="stt-seg-text">
                 {splitting
