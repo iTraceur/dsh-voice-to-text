@@ -11,7 +11,10 @@ import { SttError } from './errors.js';
 /** @typedef {import('@deepseek-ai/dsh-tools').ToolRunContext} ToolRunContext */
 
 const text = (/** @type {unknown} */ v) => [{ type: 'text', text: typeof v === 'string' ? v : JSON.stringify(v, null, 2) }];
-const jsonOutput = { schema: /** @type {const} */ ({ type: 'json' }), render: (_args, value) => text(value) };
+// dsh 0.4.0 enforces a raw JSON-Schema subset on register: the author-side
+// shorthand { type: 'json' } no longer compiles, an empty schema is the
+// unconstrained-JSON form it accepts as-is.
+const jsonOutput = { schema: {}, render: (_args, value) => text(value) };
 
 /** @param {any} job */
 export function summarizeJob(job) {
@@ -36,16 +39,20 @@ export function registerTools(ctx, service) {
       + 'By default the call blocks until the transcript is ready (about 0.3–1× the audio length locally) and returns a summary; read the text itself with get_transcript (md/srt/txt/json, rendered on demand). '
       + 'Cloud engines upload the audio to the named vendor: use them only when the user asked for that engine, and pass confirmCloudUpload=true once the user agreed to the upload. Models are downloaded automatically on first use.',
     parameters: {
-      input: { type: 'string', required: true, description: 'Local file path (absolute, or relative to the workspace) of an audio/video recording, or a public http(s) URL (URL inputs only work with cloud engines).' },
-      provider: { type: 'string', enum: PROVIDER_IDS, description: `ASR engine. One of: ${PROVIDER_IDS.map((id) => `${id} = ${PROVIDER_LABELS[id]}`).join('; ')}. Defaults to the plugin's configured default (local Whisper).` },
-      model: { type: 'string', description: 'Engine model. For provider "whisper": tiny | base | small | medium | large-v3 (default small). For cloud engines: the vendor model id.' },
-      language: { type: 'string', description: 'Spoken language hint (BCP-47 such as zh, en, ja). Omit to auto-detect.' },
-      speakerCount: { type: 'integer', description: 'Number of speakers when known (1–10); omit for automatic estimation.' },
-      hotwords: { type: 'array', items: { type: 'string' }, description: 'Names and terms likely to be misrecognised (Chinese only; local Paraformer engine).' },
-      diarization: { type: 'boolean', description: 'Separate speakers (default true). Set false for a single-speaker transcript.' },
-      confirmCloudUpload: { type: 'boolean', description: 'Required for cloud engines: true once the user agreed that this recording is uploaded to the vendor. The job is refused (provider/consent-required) without it.' },
-      wait: { type: 'boolean', description: 'Wait for completion (default true). With false, return immediately with the jobId and poll with get_transcript.' },
-      waitSeconds: { type: 'number', description: 'Maximum seconds to wait when wait=true (default 600). On timeout the job keeps running and the jobId is returned.' },
+      type: 'object',
+      properties: {
+        input: { type: 'string', description: 'Local file path (absolute, or relative to the workspace) of an audio/video recording, or a public http(s) URL (URL inputs only work with cloud engines).' },
+        provider: { type: 'string', enum: PROVIDER_IDS, description: `ASR engine. One of: ${PROVIDER_IDS.map((id) => `${id} = ${PROVIDER_LABELS[id]}`).join('; ')}. Defaults to the plugin's configured default (local Whisper).` },
+        model: { type: 'string', description: 'Engine model. For provider "whisper": tiny | base | small | medium | large-v3 (default small). For cloud engines: the vendor model id.' },
+        language: { type: 'string', description: 'Spoken language hint (BCP-47 such as zh, en, ja). Omit to auto-detect.' },
+        speakerCount: { type: 'integer', description: 'Number of speakers when known (1–10); omit for automatic estimation.' },
+        hotwords: { type: 'array', items: { type: 'string' }, description: 'Names and terms likely to be misrecognised (Chinese only; local Paraformer engine).' },
+        diarization: { type: 'boolean', description: 'Separate speakers (default true). Set false for a single-speaker transcript.' },
+        confirmCloudUpload: { type: 'boolean', description: 'Required for cloud engines: true once the user agreed that this recording is uploaded to the vendor. The job is refused (provider/consent-required) without it.' },
+        wait: { type: 'boolean', description: 'Wait for completion (default true). With false, return immediately with the jobId and poll with get_transcript.' },
+        waitSeconds: { type: 'number', description: 'Maximum seconds to wait when wait=true (default 600). On timeout the job keeps running and the jobId is returned.' },
+      },
+      required: ['input'],
     },
     output: jsonOutput,
     timeoutMs: 3_600_000,
@@ -79,10 +86,13 @@ export function registerTools(ctx, service) {
     description: 'Read the transcript of a transcription job (or a transcript file written by one), as Markdown by default. Also reports progress while a job runs. '
       + 'Large transcripts are truncated to maxChars; read the file at transcriptPath for the rest.',
     parameters: {
-      jobId: { type: 'string', description: 'Job id returned by transcribe_audio.' },
-      path: { type: 'string', description: 'Path of a transcript file (.md/.txt/.srt/.json) on disk — legacy exports or a job transcript.json — as an alternative to jobId.' },
-      format: { type: 'string', enum: ['md', 'txt', 'srt', 'json'], description: 'Format to return (default md).' },
-      maxChars: { type: 'number', description: 'Maximum characters to return (default 20000, cap 200000).' },
+      type: 'object',
+      properties: {
+        jobId: { type: 'string', description: 'Job id returned by transcribe_audio.' },
+        path: { type: 'string', description: 'Path of a transcript file (.md/.txt/.srt/.json) on disk — legacy exports or a job transcript.json — as an alternative to jobId.' },
+        format: { type: 'string', enum: ['md', 'txt', 'srt', 'json'], description: 'Format to return (default md).' },
+        maxChars: { type: 'number', description: 'Maximum characters to return (default 20000, cap 200000).' },
+      },
     },
     output: jsonOutput,
     isConcurrencySafe: () => true,
@@ -112,7 +122,10 @@ export function registerTools(ctx, service) {
     name: 'list_transcripts',
     description: 'List transcription jobs, newest first, with their state and output paths.',
     parameters: {
-      limit: { type: 'number', description: 'Maximum jobs to return (default 20, cap 100).' },
+      type: 'object',
+      properties: {
+        limit: { type: 'number', description: 'Maximum jobs to return (default 20, cap 100).' },
+      },
     },
     output: jsonOutput,
     isConcurrencySafe: () => true,
@@ -125,7 +138,11 @@ export function registerTools(ctx, service) {
   ctx.effect(() => tools.register({
     name: 'cancel_transcription',
     description: 'Cancel a running or queued transcription job.',
-    parameters: { jobId: { type: 'string', required: true, description: 'Job id returned by transcribe_audio.' } },
+    parameters: {
+      type: 'object',
+      properties: { jobId: { type: 'string', description: 'Job id returned by transcribe_audio.' } },
+      required: ['jobId'],
+    },
     output: jsonOutput,
     async execute(args) {
       const job = await service.cancel(args.jobId);
