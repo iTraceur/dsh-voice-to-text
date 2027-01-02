@@ -135,12 +135,31 @@ export class JobStore {
     });
   }
 
-  /** @param {any} record */
-  async write(record) {
+  /**
+   * @param {any} record
+   * @param {(from: string, to: string) => Promise<void>} [renameImpl] injectable for tests
+   */
+  async write(record, renameImpl = rename) {
     const final = this.file(record.id, 'job.json');
     const tmp = this.file(record.id, `job.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`);
     await writeFile(tmp, JSON.stringify(record, null, 2));
-    await rename(tmp, final);
+    // Windows can transiently fail the replace (EPERM/EBUSY/EACCES) while an AV scanner or
+    // indexer briefly holds the destination; retry with a short backoff instead of failing
+    // the whole job for a record write. The next attempt reuses the same tmp file.
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await renameImpl(tmp, final);
+        return;
+      } catch (/** @type {any} */ e) {
+        const code = e?.code;
+        if ((code === 'EPERM' || code === 'EBUSY' || code === 'EACCES') && attempt < 5) {
+          await new Promise((resolve) => setTimeout(resolve, 20 * (attempt + 1)));
+          continue;
+        }
+        await rm(tmp, { force: true }).catch(() => {});
+        throw e;
+      }
+    }
   }
 
   /** Newest first. @param {{ limit?: number, offset?: number, states?: string[] }} [filter] @returns {Promise<{ jobs: any[], total: number }>} */

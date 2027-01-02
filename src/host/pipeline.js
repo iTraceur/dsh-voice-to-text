@@ -144,8 +144,10 @@ export class Pipeline {
       const options = {
         job, wavPath, signal, config: this.config, engine: this.engine, models: this.models, secrets: this.secrets, media, inputPath: input,
         startedAt, fetchImpl: this.fetchImpl,
-        onProgress: (ratio, extra) => this.progress(jobId, 'transcribing', ratio, extra),
-        onPhase: (phase, extra) => this.phase(jobId, phase, extra),
+        // Progress writes are fire-and-forget in the providers; swallow failures so a
+        // transient record-write error cannot become an unhandled rejection (fatal for the Host).
+        onProgress: (ratio, extra) => this.progress(jobId, 'transcribing', ratio, extra).catch(() => {}),
+        onPhase: (phase, extra) => this.phase(jobId, phase, extra).catch(() => {}),
       };
       /** @type {any[]} */
       let turns = [];
@@ -159,7 +161,7 @@ export class Pipeline {
         // Local diarisation runs before recognition unless the engine labels speakers itself (A1).
         if (this.diarizationEnabled(job) && provider.diarizes === false) {
           await this.enter(jobId, 'diarizing', timings);
-          const d = await localDiarize({ ...options, language: job.request.language, onProgress: (ratio, extra) => this.progress(jobId, 'diarizing', ratio, extra) }, diarizationParams(job, this.config));
+          const d = await localDiarize({ ...options, language: job.request.language, onProgress: (ratio, extra) => this.progress(jobId, 'diarizing', ratio, extra).catch(() => {}) }, diarizationParams(job, this.config));
           turns = d.turns;
           vadSpans = d.vadSpans;
           mark();
@@ -462,7 +464,7 @@ export class Pipeline {
       const dParams = { ...diarizationParams(job, this.config), ...params };
       const d = await localDiarize({
         job, wavPath, signal, config: this.config, engine: this.engine, models: this.models, secrets: this.secrets,
-        onProgress: (ratio, extra) => this.progress(job.id, 'diarizing', ratio, extra), onPhase: (phase, extra) => this.phase(job.id, phase, extra),
+        onProgress: (ratio, extra) => this.progress(job.id, 'diarizing', ratio, extra).catch(() => {}), onPhase: (phase, extra) => this.phase(job.id, phase, extra).catch(() => {}),
         language: job.request.language,
       }, dParams);
       const turns = d.turns;

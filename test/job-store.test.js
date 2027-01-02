@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, stat } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rename, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { JobStore } from '../src/host/job-store.js';
@@ -46,5 +46,53 @@ test('load restores a job whose re-split was interrupted to done, not failed', a
     assert.equal(r.progress.phase, 'done');
     assert.equal(r.rediarizing, false);
     assert.equal(r.lastDiarizeError.code, 'job/interrupted');
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test('write retries a transient EPERM rename and succeeds, cleaning leftover tmp files', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'stt-jobs-'));
+  const store = new JobStore(dir);
+  await store.init();
+  try {
+    const job = await store.create(record());
+    const next = { ...job, state: 'downloading' };
+    let failures = 2;
+    const flakyRename = async (from, to) => {
+      if (failures-- > 0) {
+        const e = new Error(`EPERM: operation not permitted, rename '${from}' -> '${to}'`);
+        e.code = 'EPERM';
+        throw e;
+      }
+      return rename(from, to);
+    };
+    // A few transient EPERM failures (AV scanner holding job.json on Windows) must not fail
+    // the write: it retries and eventually replaces job.json.
+    await store.write(next, flakyRename);
+    const saved = JSON.parse(await readFile(store.file(job.id, 'job.json'), 'utf8'));
+    assert.equal(saved.state, 'downloading');
+    // No *.tmp litter left behind, even for the attempts that failed the rename.
+    const entries = await readdir(store.dir(job.id));
+    assert.ok(!entries.some((n) => n.endsWith('.tmp')), `tmp files left: ${entries}`);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test('write gives up on a permanent rename failure, removing the tmp file', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'stt-jobs-'));
+  const store = new JobStore(dir);
+  await store.init();
+  try {
+    const job = await store.create(record());
+    const next = { ...job, state: 'running' };
+    let calls = 0;
+    const alwaysFailingRename = async () => {
+      calls += 1;
+      const e = new Error('EISDIR: illegal operation on a directory');
+      e.code = 'EISDIR'; // not in the transient set — no retry
+      throw e;
+    };
+    await assert.rejects(() => store.write(next, alwaysFailingRename), { code: 'EISDIR' });
+    assert.equal(calls, 1);
+    const entries = await readdir(store.dir(job.id));
+    assert.ok(!entries.some((n) => n.endsWith('.tmp')), `tmp files left: ${entries}`);
   } finally { await rm(dir, { recursive: true, force: true }); }
 });

@@ -160,7 +160,8 @@ export function createOpenAiProvider(fetchImpl = fetch) {
           const text = await transcribeUnit(fetchImpl, baseUrl, apiKey, model, language, cfg, wav, o.signal, o.job.request.prompt);
           results[i] = text ? { start: units[i].start, end: units[i].end, text, unit: i, speaker: units[i].speaker } : null;
           done++;
-          void o.onProgress(done / units.length, { unit: done, unitTotal: units.length });
+          // Fire-and-forget progress write; never let it become an unhandled rejection.
+          void o.onProgress?.(done / units.length, { unit: done, unitTotal: units.length })?.catch(() => {});
         }
       };
       await Promise.all(Array.from({ length: concurrency }, worker));

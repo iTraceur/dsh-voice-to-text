@@ -32,10 +32,12 @@ export async function ensureModels(models, entries, hooks = {}) {
       onProgress: (p) => {
         if (p.phase !== 'download') return;
         const ratio = (p.fileIndex + (p.totalBytes ? p.bytes / p.totalBytes : 0)) / Math.max(1, p.fileCount);
+        // Fire-and-forget progress write: a transient failure must never surface as an
+        // unhandled rejection (the Host treats those as fatal), so swallow it here.
         void hooks.onPhase?.('downloading', {
           model: entry.label, kind: entry.kind, file: p.file, downloadedBytes: p.bytes, totalBytes: p.totalBytes,
           modelBytes: Math.round(totalBytes * ratio), modelTotalBytes: totalBytes,
-        });
+        })?.catch(() => {});
       },
     });
     dirs[`${entry.kind}/${entry.id}`] = (await models.status(entry.kind, entry.id)).dir;
