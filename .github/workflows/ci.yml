@@ -34,6 +34,11 @@ jobs:
           if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" ]]; then
             echo "run_tests=true" >> "$GITHUB_OUTPUT"; exit 0
           fi
+          # 发版 commit(push tag v* 时 Release workflow 会在三个 OS 上做完全相同的
+          # 安装/检查/测试/打包验证):跳过 main CI,避免同一 commit 双跑
+          if git tag --points-at HEAD | grep -q .; then
+            echo "run_tests=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
           base=""
           if [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then
             base="${{ github.event.pull_request.base.sha }}"
